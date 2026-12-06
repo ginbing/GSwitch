@@ -166,10 +166,11 @@ ephemeral, or ambiguous states it cannot migrate safely.
 The visible interaction is one **Switch** action. Rust owns the full transaction:
 
 1. acquire the single credential-operation lock;
-2. reject a pending recovery, then reject an active or uninspectable external
-   Codex runtime before any provider request;
+2. reject an active or uninspectable external Codex runtime before any provider
+   request;
 3. confirm the effective file-backed store through the supported Codex
-   configuration surface, then stop that helper process;
+   configuration surface, then stop that helper process, and settle any
+   interrupted switch bookkeeping against a stable read of live `auth.json`;
 4. read the live credential and preserve it into the matching saved profile only
    when it belongs to the same saved generation and no newer login awaits
    application;
@@ -181,10 +182,12 @@ The visible interaction is one **Switch** action. Rust owns the full transaction
    state again, allow one [managed refresh](#managed-refresh), and repeat the
    account check once with the resulting credential;
 7. persist pending-switch metadata and protected rollback auth;
-8. check the external process state and live credential fingerprint again;
-9. atomically replace the live credential;
-10. reread `auth.json` and confirm the requested complete credential locally;
-11. commit the active profile only after that verification.
+8. check the external process state and live credential fingerprint again, then
+   atomically replace the live credential (if the final process check,
+   fingerprint check, or write fails, immediately settle unwritten intent when
+   `auth.json` is readable);
+9. reread `auth.json` and confirm the requested complete credential locally;
+10. commit the active profile only after that verification.
 
 A switch back to the same identity is still a transaction when the saved login
 is newer than the live document. Identity equality alone cannot report success.
@@ -209,11 +212,14 @@ sign-in, open-Codex, credential-change, file-store, and recovery failures. The
 frontend combines the code with already-present account display data; provider
 errors, credential contents, and filesystem paths remain in Rust.
 
-The UI never marks a target active optimistically. If Codex is running, ask the
-user to quit it and retry; v1 does not kill or restart Codex.
+The UI never marks a target active optimistically. A failed switch reloads the
+workspace snapshot immediately so live-account and recovery state reflect disk
+reality. If Codex is running, ask the user to quit it and retry; v1 does not
+kill or restart Codex.
 
 Removing a saved profile is serialized by GSwitch's single-operation lock and
-is refused while switch recovery is pending. GSwitch protects the live identity:
+settles any interrupted switch from live `auth.json` before acting (refusing
+removal when the current Codex account cannot be confirmed). GSwitch protects the live identity:
 it cannot remove a profile that matches the current file-backed Codex credential
 or the account marked active in its store. Removing another saved profile only
 updates GSwitch's account library; it never edits live `auth.json` and is allowed
@@ -320,7 +326,11 @@ stop the remaining queue. Its card keeps
 the last result marked stale, or shows quota as unavailable when no snapshot
 exists. A compact warning on that card explains the safe failure category and
 last successful update; old percentages are explicitly labelled as the last
-result. The batch notice reports only failed quota refreshes. Adding, importing,
+result. The batch notice reports failed quota refreshes, or confirms refreshed state
+and quota when all succeeded. Toolbar **Refresh** syncs `appSnapshot` first so
+live account state, active badges, safety notices, and newly recovered accounts
+are current before the quota batch starts; card **Refresh** and idle window
+focus or visibility changes also sync `appSnapshot` quietly. Adding, importing,
 or saving an account follows the same refresh path. When a running Codex instance is
 identified as using the account, GSwitch rereads the live file-backed
 credential immediately before the request and retries once only when the same
@@ -449,19 +459,42 @@ and credentials stay in Rust. The focused result dialog resolves each result to
 the saved account's email and workspace and shows a localized status. The
 heading counts replies, uncertain requests, failures, and cancellations. If the WebView temporarily cannot read
 progress, it retains the operation ID and retries status reads without
-restarting the request. Batch Wake starts in the background. The toolbar shows
-the processed count and opens details on demand; closing running details does
-not cancel the operation or its status reads. Completion leaves the workspace
-and focus in place and changes the toolbar entry to Wake results. Done or
-closing completed details clears the one-time results and restores Wake all;
-there is no result history dashboard.
+restarting the request. Wake all, selected Wake, and single-card Wake all run in
+the background without auto-opening a dialog; the card actively being woken
+(`current_account_id`) shows a non-blocking spinner on its Wake button while
+leaving Refresh, Switch, and clicking Wake to open progress enabled. While running, the toolbar button shows
+`Waking (n)` and opens details on click; closing running details does not cancel
+the operation or its status reads. Completion syncs `appSnapshot` first, queues
+post-Wake quota refreshes for accounts where a request was sent or possibly sent
+(skipping `cancelled`, `needs_sign_in`, and `not_sent` rows, and waiting for any
+already-started pre-Wake refresh before reading post-Wake quota), fires a summary notice, and returns the toolbar button to
+**Wake all** so a second click starts a new Wake rather than reopening old
+results. Each eligible row in `WakeDialog` shows the Wake reply status separately from
+its post-Wake quota refresh status (`Quota updated`, `Quota update pending`, or
+`Quota update failed`). When an account had a Wake failure or post-Wake quota refresh
+failure, its card shows a compact status strip with **Details**, and the
+section header exposes **Wake results** until the next Wake starts. A later
+accepted fresh quota reading resolves that account's failed follow-up; an old
+cache or superseded response cannot resolve it. Closing `WakeDialog` preserves
+pending follow-ups and their eventual failures. Only when every account replied
+and its quota update succeeded does closing the dialog clear completed results.
+There is no result history dashboard.
 One account's failure does not stop the remaining queue.
 
 ## Recovery
 
 Interrupted switch and reset-credit actions retain non-secret durable intent
-plus the recovery material in the account store so a retry can distinguish a
-completed operation from one that is still pending. If a validated credential
+plus recovery material in the account store. Interrupted switches reconcile
+automatically whenever `appSnapshot`, live-account inspection, switching, or
+another credential operation reads a stable file-backed `auth.json` twice:
+GSwitch never writes `auth.json` or refreshes tokens during reconciliation,
+preserves external sign-ins (`UnknownAccount`) and sign-outs (`NotSignedIn`),
+and clears `needs_apply` only when live `auth.json` matches the saved
+credential so a newer saved login stays pending application. If `auth.json` is
+unreadable (`credential_unreadable`), its identity cannot be derived
+(`identity_unverified`), or the operation lock or store commit fails
+(`state_unavailable`), GSwitch keeps `pending_switch` intact and surfaces a
+specific notice with **Refresh**. If a validated credential
 refresh cannot be committed to the store, GSwitch keeps it as an owner-only
 pending credential. If that write also fails, the isolated profile is removed
 instead of being kept. Older inline stores are verified and rewritten, and a
@@ -470,12 +503,21 @@ as described in [architecture.md](./architecture.md); interruption leaves the
 old source recoverable.
 
 Pending-credential recovery is an explicit Rust command, not automatic startup
-replay. It rederives identity, checks the saved generation before replacing an
-existing credential, and refuses a stale or ambiguous entry. For an account
-not yet saved, it creates one local recovered profile without a provider
-request. A successful store commit precedes removal of the pending file; the
-command returns only the number recovered. The current WebView does
-not yet offer a control for this command.
+replay. `AppSnapshot` exposes only the non-active `pending_credentials` count
+(excluding actively finishing OAuth staging files) and whether all remaining
+entries are permanently obsolete (`pending_credentials_discardable`), surfacing a
+recovery notice and confirmation dialog in the WebView. Confirming recovery
+rederives identity, checks the saved generation before replacing an existing
+credential, and refuses a stale or ambiguous entry. For an account not yet
+saved, it creates one local recovered profile without a provider request. A
+successful store commit precedes removal of the pending file; the command
+returns only the number recovered. The UI keeps the save result separate from
+its subsequent account-state check. If saving succeeds but that check fails,
+the error says credentials were saved and directs the user to Refresh rather
+than retrying recovery. When only permanently unapplicable entries
+remain (for example, superseded by a newer sign-in or belonging to a removed
+account), the dialog offers an explicit two-click discard that retires only
+those obsolete entries and never deletes a recoverable copy.
 
 A damaged GSwitch account store starts in recovery mode. Resetting it preserves
 the damaged file under a recovery name and creates an empty GSwitch store; it

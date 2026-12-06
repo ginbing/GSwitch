@@ -24,6 +24,29 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
 describe("quota acceptance owner", () => {
+  it("announces fresh quota only for an accepted current reading, never a cache or superseded response", async () => {
+    const onFreshQuota = vi.fn();
+    const old = deferred<QuotaView>();
+    mocks.refreshAccountQuota.mockReturnValueOnce(old.promise);
+    const { result } = renderHook(() => useAccountQuota({ accounts, enabled: true, onFreshQuota }));
+    await waitFor(() => expect(result.current.quotas.synthetic).toBeDefined());
+    expect(onFreshQuota).not.toHaveBeenCalled();
+    let oldRequest!: Promise<QuotaView | undefined>;
+    act(() => { oldRequest = result.current.refresh("synthetic"); });
+    act(() => result.current.invalidate("synthetic"));
+    await act(async () => {
+      old.resolve(quota(Date.now() + 10_000));
+      await oldRequest;
+    });
+    expect(onFreshQuota).not.toHaveBeenCalled();
+    mocks.refreshAccountQuota.mockResolvedValueOnce({ ...quota(), status: "stale" });
+    await act(async () => { await result.current.refresh("synthetic"); });
+    expect(onFreshQuota).not.toHaveBeenCalled();
+    mocks.refreshAccountQuota.mockResolvedValueOnce(quota(Date.now() + 1000));
+    await act(async () => { await result.current.refresh("synthetic"); });
+    expect(onFreshQuota).toHaveBeenCalledExactlyOnceWith("synthetic");
+  });
+
   it("does not report a discarded failure to a manual refresh caller", async () => {
     const cache = deferred<QuotaView>();
     const refresh = deferred<QuotaView>();

@@ -9,6 +9,7 @@ export function Modal({
   t,
   wide = false,
   dismissible = true,
+  error,
 }: {
   title: string;
   children: ReactNode;
@@ -16,6 +17,7 @@ export function Modal({
   t: Translator;
   wide?: boolean;
   dismissible?: boolean;
+  error?: string;
 }) {
   const dialogRef = useRef<HTMLElement>(null);
 
@@ -86,6 +88,7 @@ export function Modal({
             </button>
           </div>
         </div>
+        {error ? <p className="dialog-error" role="alert">{error}</p> : null}
         {children}
       </section>
     </div>

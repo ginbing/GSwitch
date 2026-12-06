@@ -7,8 +7,26 @@ import type { Translator } from "./i18n";
 import { Modal } from "./Modal";
 import type { AccountView, WakeOperationView, WakeStart } from "./types";
 
-interface Input { t: Translator; notify: (notice: Notice) => void; onChanged: () => Promise<void>; onRefreshed: (id: string) => void; onShow: (visible: boolean) => void }
-function wakeResultLabel(result: WakeOperationView["results"][number], alternateModel: boolean, t: Translator) {
+export type WakeQuotaState = "not_applicable" | "pending" | "updated" | "failed";
+
+interface Input {
+  t: Translator;
+  dialogOpen: boolean;
+  clearDialogError: () => void;
+  notify: (notice: Notice) => void;
+  onChanged: () => Promise<boolean>;
+  onRefreshed: (id: string) => Promise<boolean>;
+  onShow: (visible: boolean) => void;
+}
+
+export function needsWakeQuotaRefresh(result: WakeOperationView["results"][number]): boolean {
+  return (
+    result.result !== "cancelled" &&
+    result.result !== "needs_sign_in" &&
+    result.request_state !== "not_sent"
+  );
+}
+export function wakeResultLabel(result: WakeOperationView["results"][number], alternateModel: boolean, t: Translator) {
   const labels = {
     reply_received: "wake.replyReceived",
     rate_limited: "wake.rateLimited",
@@ -31,7 +49,7 @@ function wakeResultLabel(result: WakeOperationView["results"][number], alternate
   return `${requestState}${label}${status}`;
 }
 
-function wakeSummary(wake: WakeOperationView, t: Translator) {
+export function wakeSummary(wake: WakeOperationView, t: Translator) {
   const counts = { replied: 0, unconfirmed: 0, failed: 0, cancelled: 0 };
   for (const { result } of wake.results) {
     if (result === "reply_received") counts.replied++;
@@ -52,16 +70,23 @@ export function useWake(input: Input) {
   useLayoutEffect(() => { inputs.current = input; });
   const [wake, setWake] = useState<WakeOperationView | null>(null);
   const [wakeStatusUnavailable, setWakeStatusUnavailable] = useState(false);
+  const [quotaStates, setQuotaStates] = useState<Record<string, WakeQuotaState>>({});
+  const [stateSyncFailed, setStateSyncFailed] = useState(false);
   const [starting, setStarting] = useState(false);
   const [startingAccount, setStartingAccount] = useState<string>();
   const [cancelling, setCancelling] = useState(false);
   const running = useRef(false);
+  const latestOpId = useRef<string | null>(null);
   const setDialog = useCallback((dialog: "wake" | null) => inputs.current.onShow(dialog === "wake"), []);
   const begin = async (task: () => Promise<WakeStart>, accountId?: string) => {
     if (running.current) return;
     running.current = true; setStarting(true); setStartingAccount(accountId);
     try { return await task(); }
-    catch (error) { inputs.current.notify({ kind: "error", text: friendlyError(inputs.current.t, error) }); }
+    catch (error) {
+      const text = friendlyError(inputs.current.t, error);
+      await inputs.current.onChanged();
+      inputs.current.notify({ kind: "error", text });
+    }
     finally { running.current = false; setStarting(false); setStartingAccount(undefined); }
   };
   const wakeOperationId = wake?.id;
@@ -73,26 +98,66 @@ export function useWake(input: Input) {
     let closed = false;
     let timer: number | undefined;
     const poll = async () => {
+      let next: WakeOperationView;
       try {
-        const next = await api.wakeOperation(wakeOperationId);
-        if (closed) {
-          return;
-        }
-        setWakeStatusUnavailable(false);
-        setWake(next);
-        if (next.status === "running") {
-          timer = window.setTimeout(poll, 850);
-        } else {
-          await inputs.current.onChanged();
-          for (const result of next.results) {
-            inputs.current.onRefreshed(result.account_id);
-          }
-        }
+        next = await api.wakeOperation(wakeOperationId);
       } catch {
         if (!closed) {
           setWakeStatusUnavailable(true);
           timer = window.setTimeout(poll, 2500);
         }
+        return;
+      }
+      if (closed) {
+        return;
+      }
+      setWakeStatusUnavailable(false);
+      if (next.status === "running") {
+        setWake(next);
+        timer = window.setTimeout(poll, 850);
+        return;
+      }
+      // Keep this operation running until its local-state check finishes, so
+      // another click cannot race its completion feedback or resend a request.
+      let synced = false;
+      try {
+        synced = await inputs.current.onChanged();
+      } catch {
+        // Reported below.
+      }
+      if (closed) {
+        return;
+      }
+      setStateSyncFailed(!synced);
+      const initialQuotaStates: Record<string, WakeQuotaState> = {};
+      for (const result of next.results) {
+        initialQuotaStates[result.account_id] = needsWakeQuotaRefresh(result)
+          ? "pending"
+          : "not_applicable";
+      }
+      setQuotaStates(initialQuotaStates);
+      setWake(next);
+      for (const result of next.results) {
+        if (!needsWakeQuotaRefresh(result)) {
+          continue;
+        }
+        void inputs.current.onRefreshed(result.account_id).then((ok) => {
+          if (latestOpId.current === wakeOperationId) {
+            setQuotaStates((current) => ({
+              ...current,
+              [result.account_id]: ok ? "updated" : "failed",
+            }));
+          }
+        });
+      }
+      const t = inputs.current.t;
+      if (!synced) {
+        inputs.current.notify({ kind: "error", text: t("error.wakeState") });
+      } else if (next.results.length) {
+        inputs.current.notify({
+          kind: next.results.every((result) => result.result === "reply_received") ? "success" : "info",
+          text: t("notice.wakeSummary", { summary: wakeSummary(next, t) }),
+        });
       }
     };
     timer = window.setTimeout(poll, 500);
@@ -113,38 +178,72 @@ export function useWake(input: Input) {
       ? await begin(() => api.startWake(accountId, alternateModel), accountId)
       : await begin(api.startWakeAll);
     if (result) {
-      setWake({ id: result.operation_id, status: "running", alternate_model: alternateModel, results: [] });
+      latestOpId.current = result.operation_id;
+      setWake({ id: result.operation_id, status: "running", alternate_model: alternateModel, current_account_id: accountId, results: [] });
       setWakeStatusUnavailable(false);
-      if (accountId) setDialog("wake");
+      setQuotaStates({});
+      setStateSyncFailed(false);
     }
   };
 
   const startSelectedWake = async (selectedChatGptIds: string[]) => {
+    if (wake?.status === "running") {
+      setDialog("wake");
+      return;
+    }
     const result = await begin(() => api.startWakeSelected(selectedChatGptIds));
     if (result) {
+      latestOpId.current = result.operation_id;
       setWake({ id: result.operation_id, status: "running", alternate_model: false, results: [] });
       setWakeStatusUnavailable(false);
+      setQuotaStates({});
+      setStateSyncFailed(false);
     }
   };
 
   const cancel = async () => {
     if (!wake || cancelling) return;
+    const target = inputs.current.dialogOpen ? "wake" : undefined;
+    if (target) inputs.current.clearDialogError();
     setCancelling(true);
     try { await api.cancelWake(wake.id); }
-    catch (error) { inputs.current.notify({ kind: "error", text: friendlyError(inputs.current.t, error) }); }
+    catch (error) { inputs.current.notify({ kind: "error", text: friendlyError(inputs.current.t, error), target }); }
     finally { setCancelling(false); }
   };
-  const close = () => { setDialog(null); if (wake?.status !== "running") setWake(null); };
-  return { wake, wakeStatusUnavailable, startingAccount, busy: starting && !startingAccount ? "wake-all" : cancelling ? "cancel-wake" : null, startWake, startSelectedWake, cancel, close };
+  // Only an accepted fresh reading can resolve a failed quota follow-up.
+  // Cached, discarded, and still-pending reads leave the outcome unchanged.
+  const quotaRefreshed = useCallback((id: string) => {
+    setQuotaStates((current) => current[id] === "failed" ? { ...current, [id]: "updated" } : current);
+  }, []);
+  const close = (clearCompleted = false) => {
+    setDialog(null);
+    if (clearCompleted && wake?.status !== "running") {
+      latestOpId.current = null;
+      setWake(null);
+      setQuotaStates({});
+    }
+  };
+  return { wake, wakeStatusUnavailable, quotaStates, stateSyncFailed, startingAccount, busy: starting && !startingAccount ? "wake-all" : cancelling ? "cancel-wake" : null, startWake, startSelectedWake, cancel, close, quotaRefreshed };
 }
 
-export function WakeDialog({ flow, accounts, busy, startOAuth, t }: {
-  flow: ReturnType<typeof useWake>; accounts: AccountView[]; busy: string | null; startOAuth: (account: AccountView) => Promise<void>; t: Translator;
+export function WakeDialog({ flow, accounts, busy, startOAuth, quotaStatus, error, t }: {
+  flow: ReturnType<typeof useWake>;
+  accounts: AccountView[];
+  busy: string | null;
+  startOAuth: (account: AccountView) => Promise<void>;
+  quotaStatus: (id: string) => string | undefined;
+  error?: string;
+  t: Translator;
 }) {
   const { wake, wakeStatusUnavailable, startWake } = flow;
   if (!wake) return null;
+  const cleanCompletion =
+    wake.status === "completed" &&
+    !flow.stateSyncFailed &&
+    wake.results.every((result) => result.result === "reply_received" && flow.quotaStates[result.account_id] === "updated");
+  const handleClose = () => flow.close(cleanCompletion);
   return (
-        <Modal onClose={() => { flow.close(); }} t={t} title={t("wake.title")}>
+        <Modal error={error ?? (flow.stateSyncFailed ? t("error.wakeState") : undefined)} onClose={handleClose} t={t} title={t("wake.title")}>
           <div className="wake-panel">
             <div className="wake-status">
               {wake.status === "running" ? <LoaderCircle className="spin" size={21} /> : wake.status === "completed" ? <Info size={21} /> : <CircleAlert size={21} />}
@@ -159,6 +258,7 @@ export function WakeDialog({ flow, accounts, busy, startOAuth, t }: {
                 const account = accounts.find((saved) => saved.id === result.account_id);
                 const primary = account ? accountPrimaryName(account) : result.label;
                 const secondary = account ? accountSecondaryName(account, primary, t) : undefined;
+                const quotaLabel = quotaStatus(result.account_id);
                 return (
                   <li key={result.account_id + "-" + result.result + "-" + index}>
                     <span className={"wake-result-dot wake-" + result.result} />
@@ -168,6 +268,7 @@ export function WakeDialog({ flow, accounts, busy, startOAuth, t }: {
                         {secondary ? <span>{secondary}</span> : null}
                       </div>
                       <p>{wakeResultLabel(result, wake.alternate_model === true, t)}</p>
+                      {quotaLabel ? <p>{quotaLabel}</p> : null}
                       {result.result === "needs_sign_in" && account ? (
                         <button className="wake-retry" onClick={() => void startOAuth(account)} type="button">{t("account.signInAgain")}</button>
                       ) : null}
@@ -191,12 +292,10 @@ export function WakeDialog({ flow, accounts, busy, startOAuth, t }: {
               {wake.status === "running" ? (
                 <>
                   <button className="button button-secondary" disabled={busy !== null} onClick={() => void flow.cancel()} type="button">{t("wake.cancelRemaining")}</button>
-                  <button className="button button-primary" onClick={flow.close} type="button">{t("wake.runInBackground")}</button>
+                  <button className="button button-primary" onClick={() => flow.close(false)} type="button">{t("wake.runInBackground")}</button>
                 </>
               ) : null}
-              {wake.status !== "running" ? <button className="button button-primary" disabled={busy !== null} onClick={() => {
-                flow.close();
-              }} type="button">{t("common.done")}</button> : null}
+              {wake.status !== "running" ? <button className="button button-primary" disabled={busy !== null} onClick={handleClose} type="button">{t("common.done")}</button> : null}
             </div>
           </div>
         </Modal>

@@ -58,7 +58,8 @@ export const api = {
     invoke<boolean>("enable_account_switching"),
   switchAccount: (targetId: string) =>
     invoke<SwitchOutcome>("switch_account", { targetId }),
-  recoverPendingSwitch: () => invoke<void>("recover_pending_switch"),
+  recoverPendingCredentials: () => invoke<number>("recover_pending_credentials"),
+  discardPendingCredentials: () => invoke<number>("discard_pending_credentials"),
   removeSavedAccount: (id: string) =>
     invoke<void>("remove_saved_account", { id }),
   accountQuota: (id: string) => invoke<QuotaView>("get_account_quota", { id }),

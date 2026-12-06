@@ -197,8 +197,9 @@ pub struct StorageView {
     pub reason: Option<StorageRecoveryReason>,
 }
 
-/// A single read-only view for the initial workspace render. Credential
-/// documents and raw storage errors remain on the Rust side.
+/// A single workspace projection. Reading it may settle an interrupted
+/// switch in GSwitch's own store, but never writes the live credential.
+/// Credential documents and raw storage errors remain on the Rust side.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppSnapshot {
     pub storage: StorageView,
@@ -208,6 +209,10 @@ pub struct AppSnapshot {
     /// credit and idempotency key must remain in Rust-owned storage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_reset: Option<PendingResetView>,
+    #[serde(default)]
+    pub pending_credentials: u32,
+    #[serde(default)]
+    pub pending_credentials_discardable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<RuntimeInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,6 +227,9 @@ pub enum LiveAccountStatus {
     UnknownAccount,
     FileStoreRequired,
     RecoveryRequired,
+    CredentialUnreadable,
+    IdentityUnverified,
+    StateUnavailable,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -630,6 +638,8 @@ mod tests {
                 message: None,
             },
             accounts: Vec::new(),
+            pending_credentials: 2,
+            pending_credentials_discardable: true,
             pending_reset: Some(PendingResetView {
                 account_id: "account-1".into(),
                 discardable: false,
@@ -641,6 +651,9 @@ mod tests {
         let serialized = serde_json::to_string(&snapshot).expect("serialize snapshot");
         assert!(serialized
             .contains("\"pending_reset\":{\"account_id\":\"account-1\",\"discardable\":false}"));
+        assert!(serialized.contains("\"pending_credentials\":2"));
+        assert!(serialized.contains("\"pending_credentials_discardable\":true"));
+        assert!(!serialized.contains("credential\":"));
         assert!(!serialized.contains("credit_id"));
         assert!(!serialized.contains("idempotency_key"));
     }

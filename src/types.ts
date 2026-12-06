@@ -45,6 +45,8 @@ export interface AppSnapshot {
   storage: StorageView;
   accounts: AccountView[];
   pending_reset?: PendingResetView;
+  pending_credentials?: number;
+  pending_credentials_discardable?: boolean;
   runtime?: RuntimeInfo;
   live?: LiveAccountView;
 }
@@ -54,7 +56,10 @@ export type LiveAccountStatus =
   | "not_signed_in"
   | "unknown_account"
   | "file_store_required"
-  | "recovery_required";
+  | "recovery_required"
+  | "credential_unreadable"
+  | "identity_unverified"
+  | "state_unavailable";
 
 export interface LiveAccountView {
   status: LiveAccountStatus;

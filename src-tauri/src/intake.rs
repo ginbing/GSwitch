@@ -150,6 +150,18 @@ pub(crate) struct OAuthRecovery {
     live_identity: Option<AccountIdentity>,
 }
 
+#[cfg(test)]
+impl OAuthRecovery {
+    pub(crate) fn for_test_new() -> Self {
+        Self {
+            target: None,
+            baseline: Vec::new(),
+            live_fingerprint: None,
+            live_identity: None,
+        }
+    }
+}
+
 fn oauth_target(
     state: &AppState,
     target_id: Option<String>,
@@ -402,6 +414,57 @@ fn monitor_oauth(
     }
     state.stage_oauth_recovery(login_id, &credential, context.clone())?;
     Ok(Some(()))
+}
+
+/// Returns true only when a staged OAuth recovery entry can no longer be
+/// applied to the current account store regardless of retry or network state.
+pub(crate) fn oauth_recovery_is_unapplicable(
+    store: &crate::storage::AccountStore,
+    credential: &Value,
+    context: &OAuthRecovery,
+) -> bool {
+    let Ok(identity) = identity::derive_identity(&AccountKind::ChatGpt, credential) else {
+        return true;
+    };
+    let previous = store.accounts.iter().find(|account| {
+        account.kind == AccountKind::ChatGpt && account.identity.as_ref() == Some(&identity)
+    });
+    let already_saved = previous.is_some_and(|account| &account.credential == credential);
+    if let Some(target) = context.target.as_ref() {
+        if identity != target.identity {
+            return true;
+        }
+        if already_saved {
+            return previous.is_none_or(|saved| saved.id != target.id);
+        }
+        let Some(current) = store
+            .accounts
+            .iter()
+            .find(|account| account.id == target.id)
+        else {
+            return true;
+        };
+        return current.kind != AccountKind::ChatGpt
+            || current.identity.as_ref() != Some(&target.identity)
+            || current.email != target.email
+            || current.credential_generation != target.generation;
+    }
+    if already_saved {
+        return false;
+    }
+    match (
+        previous,
+        context
+            .baseline
+            .iter()
+            .find(|view| previous.is_some_and(|account| account.id == view.id)),
+    ) {
+        (Some(account), Some(baseline)) if account.credential_generation == baseline.revision => {
+            false
+        }
+        (None, None) => false,
+        _ => true,
+    }
 }
 
 /// Rechecks provider identity before a short serialized save. The staged

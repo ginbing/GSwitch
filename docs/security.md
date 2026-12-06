@@ -204,7 +204,13 @@ separate user-initiated alternate-model request.
 ## Recovery invariants
 
 - A pending switch records the target, expected identity, previous active
-  profile, transaction stage, and the previous live auth.
+  profile, transaction stage, and the previous live auth. If a pre-write check
+  or the live write fails, or if an operation was interrupted, GSwitch
+  reconciles its own store only after two matching reads of `auth.json` with a
+  verified identity (or confirmed absence), never writing `auth.json` or
+  marking a newer saved login applied. Unreadable `auth.json`, unverified
+  identity, or a failed store commit retains `pending_switch` and reports a
+  specific status.
 - A pending reset records the account, start time, and the exact credit and
   idempotency key so retry cannot intentionally double-consume.
 - The WebView receives only the saved account of a pending reset and whether
@@ -223,11 +229,15 @@ separate user-initiated alternate-model request.
   fails, remove the isolated profile rather than keep its `auth.json` as a
   fallback.
 - An explicit pending-credential recovery reads the pending files only in
-  Rust. It derives the document identity again, accepts an existing account
+  Rust. `AppSnapshot` exposes only the count of non-active pending files and
+  whether all remaining entries are permanently unapplicable so the WebView can
+  offer recovery or explicit discard. Recovery derives the document identity again, accepts an existing account
   only at the recorded generation, and refuses to overwrite a newer secret.
   It commits the store before retiring the pending file, so interruption can
   be retried. A document that fails the intended identity check stays pending
-  but cannot be applied as another account. IPC receives only a count, never a
+  and cannot be applied as another account; explicit discard retires only
+  provably unapplicable entries and never removes a recoverable copy or an
+  actively finishing OAuth staging file. IPC receives only a count, never a
   credential or recovery reference.
 - An isolated profile is removed when its operation ends, once GSwitch has
   stopped the App Server's owned process group/job or its five-second cleanup

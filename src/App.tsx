@@ -15,6 +15,7 @@ import {
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -46,7 +47,7 @@ import type {
   SwitchFailureCode,
 } from "./types";
 import { AccountIntakeDialog, FirstRun, useAccountIntake } from "./AccountIntake";
-import { WakeDialog, useWake } from "./Wake";
+import { WakeDialog, needsWakeQuotaRefresh, useWake, wakeResultLabel } from "./Wake";
 import { Modal } from "./Modal";
 import { friendlyError, type Notice } from "./feedback";
 import { UpdateNotice, useUpdate } from "./Update";
@@ -54,7 +55,7 @@ import { UpdateNotice, useUpdate } from "./Update";
 type Dialog =
   | "add"
   | "enable-switching"
-  | "recover-switch"
+  | "recover-credentials"
   | "recover-reset-credit"
   | "storage-recovery"
   | "reset"
@@ -125,13 +126,28 @@ function removeFailureMessage(t: Translator, error: unknown) {
   if (/active codex account cannot be removed/i.test(message)) {
     return t("remove.activeAccount");
   }
-  if (/recover a previous switch before starting another/i.test(message)) {
+  if (/recover a previous switch before starting another|could not confirm the current codex account/i.test(message)) {
     return t("remove.recoveryRequired");
   }
   if (/unfinished reset/i.test(message)) {
     return t("remove.pendingReset");
   }
   return t("remove.failed");
+}
+
+function sameAccountView(left: AccountView, right: AccountView) {
+  return (
+    left.id === right.id &&
+    left.label === right.label &&
+    left.kind === right.kind &&
+    left.email === right.email &&
+    left.plan_type === right.plan_type &&
+    left.workspace_name === right.workspace_name &&
+    left.active === right.active &&
+    Boolean(left.needs_apply) === Boolean(right.needs_apply) &&
+    Boolean(left.sign_in_required) === Boolean(right.sign_in_required) &&
+    (left.revision ?? 0) === (right.revision ?? 0)
+  );
 }
 
 function accountGridHasGlobalMutation(busy: string | null) {
@@ -146,7 +162,8 @@ function accountGridHasGlobalMutation(busy: string | null) {
     "import-key",
     "save-current",
     "enable-switching",
-    "recover-switch",
+    "recover-credentials",
+    "discard-credentials",
     "recover-reset-credit",
     "reset-damaged-store",
   ].includes(busy) || busy.startsWith("switch:") || busy.startsWith("reset:") || busy.startsWith("remove:");
@@ -192,20 +209,41 @@ function useConfirmClick() {
 export default function App() {
   const [languagePreference, setLanguagePreference] = useState<LanguagePreference>(() => readLanguagePreference());
   const [accounts, setAccounts] = useState<AccountView[]>([]);
+  const accountsRef = useRef<AccountView[]>([]);
   const [accountSignInNeeded, setAccountSignInNeeded] = useState<Record<string, boolean>>({});
   const [live, setLive] = useState<LiveAccountView | null>(null);
   const [storage, setStorage] = useState<StorageView | null>(null);
+  const [pendingCredentials, setPendingCredentials] = useState(0);
+  const [pendingCredentialsDiscardable, setPendingCredentialsDiscardable] = useState(false);
+  const [discardCredentialsConfirmation, setDiscardCredentialsConfirmation] = useState(false);
+  const [refreshingWorkspace, setRefreshingWorkspace] = useState(false);
+  const workspaceRefreshRunning = useRef(false);
   const [pendingReset, setPendingReset] = useState<PendingResetView | null>(null);
   const pendingResetCredit = pendingReset !== null;
   const [discardConfirmation, setDiscardConfirmation] = useState(false);
   const [loading, setLoading] = useState(true);
   const [taskBusy, setBusy] = useState<string | null>(null);
   const [accountBusy, setAccountBusy] = useState<Record<string, AccountBusyAction>>({});
-  const [dialog, setDialog] = useState<Dialog>(null);
+  const [dialog, setDialogState] = useState<Dialog>(null);
+  const currentDialog = useRef<Dialog>(null);
+  useLayoutEffect(() => {
+    currentDialog.current = dialog;
+  }, [dialog]);
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>([]);
   const confirm = useConfirmClick();
-  const [notice, setNotice] = useState<Notice | null>(null);
+  const [notice, setNoticeState] = useState<Notice | null>(null);
+  const setNotice = useCallback((next: Notice | null) => {
+    setNoticeState(next);
+  }, []);
+  const clearDialogError = useCallback((target: NonNullable<Dialog>) => {
+    setNoticeState((current) => current?.target === target ? null : current);
+  }, []);
+  const setDialog = useCallback((next: Dialog) => {
+    currentDialog.current = next;
+    setDialogState(next);
+    setNoticeState((current) => current?.target ? null : current);
+  }, []);
   const [resetAccount, setResetAccount] = useState<AccountView | null>(null);
   const [removeAccount, setRemoveAccount] = useState<AccountView | null>(null);
   const [removeError, setRemoveError] = useState<string | null>(null);
@@ -215,15 +253,17 @@ export default function App() {
   const initialSnapshotLoaded = useRef(false);
   const locale = useMemo(() => resolveLocale(languagePreference), [languagePreference]);
   const t = useMemo(() => createTranslator(locale.language), [locale.language]);
+  const wakeQuotaRefreshed = useRef<((id: string) => void) | undefined>(undefined);
 
-  const { quotas, failures: quotaFailures, now: clock, progress: refreshProgress, refresh: requestQuotaRefresh, refreshAll: refreshAllQuotas, refreshAfterChange: refreshChangedQuota, invalidate: invalidateQuota, applyReset: applyResetQuota } = useAccountQuota({
+  const { quotas, failures: quotaFailures, now: clock, progress: refreshProgress, refresh: requestQuotaRefresh, refreshAll: refreshAllQuotas, refreshAfterChange: refreshChangedQuota, refreshAfterWake, invalidate: invalidateQuota, applyReset: applyResetQuota, syncAccounts: syncQuotaAccounts } = useAccountQuota({
     accounts, activeId: live?.account?.id, enabled: !loading && storage?.status === "ready",
+    onFreshQuota: (id) => wakeQuotaRefreshed.current?.(id),
   });
 
   useEffect(() => {
     if (!notice || notice.kind === "error") return;
     const timeout = window.setTimeout(() => {
-      setNotice((current) => current === notice ? null : current);
+      setNoticeState((current) => current === notice ? null : current);
     }, notice.kind === "success" ? 4000 : 6000);
     return () => window.clearTimeout(timeout);
   }, [notice]);
@@ -233,43 +273,57 @@ export default function App() {
     saveLanguagePreference(preference);
   };
 
-  const loadSnapshot = useCallback(async () => {
+  const loadSnapshot = useCallback(async (): Promise<boolean> => {
     const sequence = ++snapshotSequence.current;
     if (!initialSnapshotLoaded.current) setLoading(true);
     try {
       const initial = await api.appSnapshot();
-      if (sequence !== snapshotSequence.current) return;
+      if (sequence !== snapshotSequence.current) return false;
       const activeAccountId = initial.live?.account?.id;
-      const nextAccounts = [...initial.accounts].sort(
-        (left, right) =>
-          Number(right.active || right.id === activeAccountId) -
-          Number(left.active || left.id === activeAccountId),
-      );
-      setAccounts((current) => {
-        if (!current.length) return nextAccounts;
+      const nextAccounts = initial.accounts
+        .map((account) => ({ ...account, active: account.id === activeAccountId }))
+        .sort((left, right) => Number(right.active) - Number(left.active));
+      const previousAccounts = accountsRef.current;
+      let orderedAccounts: AccountView[];
+      if (!previousAccounts.length) {
+        orderedAccounts = nextAccounts;
+      } else {
         const byId = new Map(nextAccounts.map((account) => [account.id, account]));
-        const retained = current.flatMap((account) => byId.has(account.id) ? [byId.get(account.id)!] : []);
-        const added = nextAccounts.filter((account) => !current.some((saved) => saved.id === account.id));
-        return [...retained, ...added];
-      });
+        const retained = previousAccounts.flatMap((account) => byId.has(account.id) ? [byId.get(account.id)!] : []);
+        const added = nextAccounts.filter((account) => !previousAccounts.some((saved) => saved.id === account.id));
+        orderedAccounts = [...retained, ...added];
+      }
+      if (
+        orderedAccounts.length === previousAccounts.length &&
+        orderedAccounts.every((account, index) => sameAccountView(account, previousAccounts[index]!))
+      ) {
+        orderedAccounts = previousAccounts;
+      }
+      accountsRef.current = orderedAccounts;
+      setAccounts(orderedAccounts);
       setSelectedAccountIds((current) =>
-        current.filter((id) => nextAccounts.some((account) => account.id === id)),
+        current.filter((id) => orderedAccounts.some((account) => account.id === id)),
       );
       setStorage(initial.storage);
       setPendingReset(initial.pending_reset ?? null);
+      setPendingCredentials(initial.pending_credentials ?? 0);
+      setPendingCredentialsDiscardable(Boolean(initial.pending_credentials_discardable));
       setLive(initial.live || null);
+      syncQuotaAccounts(orderedAccounts, activeAccountId, initial.storage.status === "ready");
+      return true;
     } catch (error) {
       setNotice({
         kind: "error",
         text: friendlyError(t, error, t("error.snapshot")),
       });
+      return false;
     } finally {
       if (sequence === snapshotSequence.current) {
         initialSnapshotLoaded.current = true;
         setLoading(false);
       }
     }
-  }, [t]);
+  }, [setNotice, syncQuotaAccounts, t]);
 
   useEffect(() => {
     void loadSnapshot();
@@ -278,7 +332,12 @@ export default function App() {
   const updateFlow = useUpdate();
 
   const intake = useAccountIntake({
-    t, formatLocale: locale.formatLocale, notify: setNotice, onChanged: loadSnapshot,
+    t,
+    formatLocale: locale.formatLocale,
+    dialogOpen: dialog === "add",
+    clearDialogError: () => clearDialogError("add"),
+    notify: setNotice,
+    onChanged: async () => { await loadSnapshot(); },
     onShow: visible => setDialog(visible ? "add" : null),
     onStartingSignIn: invalidateQuota,
     onAuthenticated: (account, target) => {
@@ -288,15 +347,38 @@ export default function App() {
   });
   const { startOAuth, chooseImportFile, openAddDialog } = intake;
   const wakeFlow = useWake({
-    t, notify: setNotice, onChanged: loadSnapshot, onRefreshed: refreshChangedQuota,
+    t,
+    dialogOpen: dialog === "wake",
+    clearDialogError: () => clearDialogError("wake"),
+    notify: setNotice,
+    onChanged: loadSnapshot,
+    onRefreshed: refreshAfterWake,
     onShow: visible => setDialog(visible ? "wake" : null),
   });
   const { wake, startWake } = wakeFlow;
+  useLayoutEffect(() => { wakeQuotaRefreshed.current = wakeFlow.quotaRefreshed; }, [wakeFlow.quotaRefreshed]);
   const startSelectedWake = () => wakeFlow.startSelectedWake(accounts.filter(account => account.kind === "chat_gpt" && selectedAccountIds.includes(account.id)).map(account => account.id));
   const busy = taskBusy ?? intake.busy ?? wakeFlow.busy;
 
+  useEffect(() => {
+    let syncing = false;
+    const sync = () => {
+      if (syncing || loading || busy !== null || dialog !== null || workspaceRefreshRunning.current || document.visibilityState === "hidden") return;
+      syncing = true;
+      void loadSnapshot().finally(() => { syncing = false; });
+    };
+    window.addEventListener("focus", sync);
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      window.removeEventListener("focus", sync);
+      document.removeEventListener("visibilitychange", sync);
+    };
+  }, [busy, dialog, loading, loadSnapshot]);
+
   const runTask = useCallback(
     async <T,>(key: string, task: () => Promise<T>, reload = true): Promise<T | undefined> => {
+      const target = currentDialog.current ?? undefined;
+      if (target) clearDialogError(target);
       setBusy(key);
       try {
         const result = await task();
@@ -305,17 +387,19 @@ export default function App() {
         }
         return result;
       } catch (error) {
-        setNotice({ kind: "error", text: friendlyError(t, error) });
+        setNotice({ kind: "error", text: friendlyError(t, error), target });
         return undefined;
       } finally {
         setBusy(null);
       }
     },
-    [loadSnapshot, t],
+    [clearDialogError, loadSnapshot, setNotice, t],
   );
 
   const runVoidTask = useCallback(
     async (key: string, task: () => Promise<void>, reload = true): Promise<boolean> => {
+      const target = currentDialog.current ?? undefined;
+      if (target) clearDialogError(target);
       setBusy(key);
       try {
         await task();
@@ -324,13 +408,13 @@ export default function App() {
         }
         return true;
       } catch (error) {
-        setNotice({ kind: "error", text: friendlyError(t, error) });
+        setNotice({ kind: "error", text: friendlyError(t, error), target });
         return false;
       } finally {
         setBusy(null);
       }
     },
-    [loadSnapshot, t],
+    [clearDialogError, loadSnapshot, setNotice, t],
   );
 
   // A refresh only reads quota, so the same account can start Wake while it
@@ -364,7 +448,7 @@ export default function App() {
         });
       }
     },
-    [t],
+    [setNotice, t],
   );
 
   const copyAccountEmail = async (account: AccountView) => {
@@ -378,20 +462,43 @@ export default function App() {
   };
 
   const refreshAll = async () => {
-    const { failures } = await refreshAllQuotas();
-    if (failures) setNotice({ kind: "info", text: t("notice.quotaUnavailable", { count: formatNumber(failures, locale.formatLocale) }) });
+    if (workspaceRefreshRunning.current) return;
+    workspaceRefreshRunning.current = true;
+    setRefreshingWorkspace(true);
+    try {
+      const synced = await loadSnapshot();
+      const result = await refreshAllQuotas();
+      if (!synced) return;
+      setNotice({
+        kind: result.failures ? "info" : "success",
+        text: result.failures
+          ? t("notice.quotaUnavailable", { count: formatNumber(result.failures, locale.formatLocale) })
+          : result.total
+            ? t("notice.refreshed", { count: formatNumber(result.total, locale.formatLocale) })
+            : t("notice.stateRefreshed"),
+      });
+    } finally {
+      workspaceRefreshRunning.current = false;
+      setRefreshingWorkspace(false);
+    }
   };
 
   const switchAccount = async (account: AccountView) => {
+    ++snapshotSequence.current;
     setBusy("switch:" + account.id);
     try {
       const outcome = await api.switchAccount(account.id);
+      ++snapshotSequence.current;
       setAccountSignInNeeded((current) => ({ ...current, [account.id]: false }));
-      setAccounts((current) => current.map((saved) =>
-        saved.id === outcome.account.id
-          ? { ...outcome.account, active: true }
-          : { ...saved, active: false },
-      ).sort((left, right) => Number(right.active) - Number(left.active)));
+      setAccounts((current) => {
+        const next = current.map((saved) =>
+          saved.id === outcome.account.id
+            ? { ...outcome.account, active: true }
+            : { ...saved, active: false },
+        ).sort((left, right) => Number(right.active) - Number(left.active));
+        accountsRef.current = next;
+        return next;
+      });
       setLive({ status: "ready", credential_store: "file", account: outcome.account });
       setNotice(null);
       refreshChangedQuota(outcome.account);
@@ -399,6 +506,7 @@ export default function App() {
       if (asSwitchFailure(error)?.code === "account_needs_sign_in") {
         setAccountSignInNeeded((current) => ({ ...current, [account.id]: true }));
       }
+      await loadSnapshot();
       setNotice({ kind: "error", text: switchFailureMessage(t, error, account) });
     } finally {
       setBusy(null);
@@ -407,7 +515,10 @@ export default function App() {
 
   // The card itself shows the refreshed quota; only failures need a notice.
   const refreshAccount = async (account: AccountView) => {
-    await runAccountTask(account.id, "refresh", () => requestQuotaRefresh(account.id));
+    await Promise.all([
+      runAccountTask(account.id, "refresh", () => requestQuotaRefresh(account.id)),
+      loadSnapshot(),
+    ]);
   };
 
   const exportSelectedAccounts = async () => {
@@ -532,7 +643,7 @@ export default function App() {
     try {
       await api.openStorageMigrationRelease();
     } catch {
-      setNotice({ kind: "error", text: t("recovery.openMigrationReleaseFailed") });
+      setNotice({ kind: "error", text: t("recovery.openMigrationReleaseFailed"), target: "storage-recovery" });
     }
   };
 
@@ -548,6 +659,41 @@ export default function App() {
         kind: "success",
         text: t("notice.storageReset"),
       });
+    }
+  };
+
+  const recoverSavedCredentials = async () => {
+    clearDialogError("recover-credentials");
+    setBusy("recover-credentials");
+    try {
+      const count = await api.recoverPendingCredentials();
+      const synced = await loadSnapshot();
+      setDiscardCredentialsConfirmation(false);
+      setDialog(null);
+      setNotice({
+        kind: synced ? "success" : "error",
+        text: t(synced ? "notice.credentialsRecovered" : "error.credentialsSavedStateUnavailable", { count: formatNumber(count, locale.formatLocale) }),
+      });
+    } catch (error) {
+      await loadSnapshot();
+      setNotice({ kind: "error", text: friendlyError(t, error), target: "recover-credentials" });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const discardSavedCredentials = async () => {
+    if (!discardCredentialsConfirmation) {
+      setDiscardCredentialsConfirmation(true);
+      return;
+    }
+    const result = await runTask("discard-credentials", api.discardPendingCredentials);
+    setDiscardCredentialsConfirmation(false);
+    if (result !== undefined) {
+      setDialog(null);
+      setNotice({ kind: "success", text: t("notice.credentialsDiscarded", { count: formatNumber(result, locale.formatLocale) }) });
+    } else {
+      await loadSnapshot();
     }
   };
 
@@ -576,7 +722,7 @@ export default function App() {
   const runningAny = (...keys: string[]) =>
     busy !== null && keys.some((key) => (key.endsWith(":") ? busy.startsWith(key) : busy === key));
 
-  const safetyNotice = useMemo(() => {
+  const safetyNotice = (() => {
     if (storage?.status === "recovery_required") {
       return {
         icon: <ShieldAlert size={20} />,
@@ -587,6 +733,15 @@ export default function App() {
           confirm.disarm();
           setDialog("storage-recovery");
         },
+      };
+    }
+    if (pendingCredentials) {
+      return {
+        icon: <CircleAlert size={20} />,
+        title: t("safety.credentialsTitle"),
+        body: t("safety.credentialsBody", { count: formatNumber(pendingCredentials, locale.formatLocale) }),
+        action: t("recovery.finishSave"),
+        onAction: () => setDialog("recover-credentials"),
       };
     }
     if (pendingResetCredit) {
@@ -624,17 +779,62 @@ export default function App() {
         onAction: () => setDialog("enable-switching"),
       };
     }
-    if (live.status === "recovery_required") {
+    if (["recovery_required", "credential_unreadable", "identity_unverified", "state_unavailable"].includes(live.status)) {
       return {
         icon: <CircleAlert size={20} />,
-        title: t("safety.switchTitle"),
-        body: t("safety.switchBody"),
-        action: t("safety.reviewRecovery"),
-        onAction: () => setDialog("recover-switch"),
+        title: t("safety.currentUnavailable"),
+        body: t(
+          live.status === "credential_unreadable"
+            ? "safety.credentialUnreadable"
+            : live.status === "identity_unverified"
+              ? "safety.identityUnverified"
+              : "safety.stateUnavailable",
+        ),
+        action: t("common.refresh"),
+        onAction: () => void refreshAll(),
       };
     }
     return null;
-  }, [live, pendingResetCredit, runTask, storage, t]);
+  })();
+
+  const wakeQuotaStatus = (id: string): string | undefined => {
+    const result = wake?.results.find((entry) => entry.account_id === id);
+    if (!result || !needsWakeQuotaRefresh(result)) {
+      return undefined;
+    }
+    const state = wakeFlow.quotaStates[id] ?? "pending";
+    if (state === "not_applicable") {
+      return undefined;
+    }
+    if (state === "updated") {
+      return t("wake.quotaUpdated");
+    }
+    if (state === "failed") {
+      return t("wake.quotaFailed");
+    }
+    return t("wake.quotaPending");
+  };
+
+  const wakeFeedback = (id: string) => {
+    const result = wake?.results.find((entry) => entry.account_id === id);
+    if (!result || result.result === "cancelled") {
+      return undefined;
+    }
+    const quotaFailed = wakeFlow.quotaStates[id] === "failed";
+    if (result.result === "reply_received" && !quotaFailed) {
+      return undefined;
+    }
+    return {
+      text: wakeResultLabel(result, wake?.alternate_model === true, t),
+      quota: wakeQuotaStatus(id),
+    };
+  };
+
+  const dialogError = dialog !== null && notice?.kind === "error" && notice.target === dialog ? notice.text : undefined;
+  const showToast = Boolean(
+    notice &&
+      !(dialog !== null && notice.kind === "error" && (notice.target === dialog || (dialog === "wake" && wakeFlow.stateSyncFailed))),
+  );
 
   return (
     <main className="app-shell">
@@ -644,25 +844,24 @@ export default function App() {
           <h1>GSwitch</h1>
         </div>
         <div className="toolbar-actions">
-          <button className="button button-quiet" disabled={loading || busy !== null || refreshProgress !== null || storageRecovery} onClick={() => void refreshAll()} type="button">
-            <RefreshCw className={refreshProgress ? "spin" : ""} size={16} />
+          <button className="button button-quiet" disabled={loading || busy !== null || refreshProgress !== null || refreshingWorkspace || storageRecovery} onClick={() => void refreshAll()} type="button">
+            <RefreshCw className={refreshProgress || refreshingWorkspace ? "spin" : ""} size={16} />
             {refreshProgress
               ? t("toolbar.refreshing", {
                 done: formatNumber(refreshProgress.done, locale.formatLocale),
                 total: formatNumber(refreshProgress.total, locale.formatLocale),
               })
-              : t("common.refresh")}
+              : t(refreshingWorkspace ? "toolbar.syncing" : "common.refresh")}
           </button>
           <button
             className="button button-secondary"
-            disabled={busy !== null || loading || storageRecovery || (!wake && chatGptAccounts.length === 0)}
-            onClick={() => wake ? setDialog("wake") : void startWake()}
+            disabled={busy !== null || loading || storageRecovery || chatGptAccounts.length === 0}
+            onClick={() => wake?.status === "running" ? setDialog("wake") : void startWake()}
             type="button"
           >
             {wake?.status === "running" ? <LoaderCircle className="spin" size={16} /> : <Zap size={16} />}
-            {wake ? wake.status === "running"
+            {wake?.status === "running"
               ? t("wake.progress", { count: formatNumber(wake.results.length, locale.formatLocale) })
-              : t("wake.viewResults")
               : t("toolbar.wakeAll")}
           </button>
           <button
@@ -699,7 +898,7 @@ export default function App() {
       <div className="content">
         <UpdateNotice flow={updateFlow} language={locale.language} t={t} />
 
-        {notice ? (
+        {showToast && notice ? (
           <div className={"toast toast-" + notice.kind} role={notice.kind === "error" ? "alert" : "status"}>
             {notice.kind === "success" ? <CircleCheck size={17} /> : <CircleAlert size={17} />}
             <span>{notice.text}</span>
@@ -754,6 +953,8 @@ export default function App() {
               <div className="section-heading-actions">
                 <p>{t("accounts.recoveryDescription")}</p>
               </div>
+            ) : wake && wake.status !== "running" ? (
+              <button className="text-button" onClick={() => setDialog("wake")} type="button">{t("wake.viewResults")}</button>
             ) : null}
           </div>
 
@@ -827,8 +1028,9 @@ export default function App() {
               {accounts.map((account) => (
                 <AccountCard
                   account={account}
-                  active={account.active || account.id === currentActiveId}
+                  active={account.id === currentActiveId}
                   busyAction={wakeFlow.startingAccount === account.id ? "wake" : accountBusy[account.id] ?? (busy === "switch:" + account.id ? "switch" : undefined)}
+                  waking={wakeFlow.startingAccount === account.id || (wake?.status === "running" && wake.current_account_id === account.id)}
                   formatLocale={locale.formatLocale}
                   now={clock}
                   globalBusy={accountGridBusy}
@@ -854,6 +1056,8 @@ export default function App() {
                   resetRecoveryRequired={pendingResetCredit}
                   onSwitch={() => void switchAccount(account)}
                   onWake={() => void startWake(account.id)}
+                  wakeFeedback={wakeFeedback(account.id)}
+                  onWakeDetails={() => setDialog("wake")}
                   onSelectionChange={() => {
                     setSelectedAccountIds((current) =>
                       current.includes(account.id)
@@ -882,11 +1086,12 @@ export default function App() {
         </section>
       </div>
 
-      {dialog === "add" ? <AccountIntakeDialog flow={intake} busy={busy} t={t} /> : null}
+      {dialog === "add" ? <AccountIntakeDialog busy={busy} error={dialogError} flow={intake} t={t} /> : null}
 
       {dialog === "export" ? (
         <Modal
           dismissible={!runningAny("export-accounts")}
+          error={dialogError}
           onClose={() => {
             confirm.disarm();
             setDialog(null);
@@ -927,6 +1132,7 @@ export default function App() {
       {dialog === "storage-recovery" ? (
         <Modal
           dismissible={!runningAny("reset-damaged-store")}
+          error={dialogError}
           onClose={() => {
             confirm.disarm();
             setDialog(null);
@@ -971,7 +1177,7 @@ export default function App() {
       ) : null}
 
       {dialog === "enable-switching" ? (
-        <Modal dismissible={!runningAny("enable-switching")} onClose={() => setDialog(null)} t={t} title={t("switching.title")}>
+        <Modal dismissible={!runningAny("enable-switching")} error={dialogError} onClose={() => setDialog(null)} t={t} title={t("switching.title")}>
           <div className="confirm-panel">
             <ShieldAlert size={26} />
             <p>{t("switching.body")}</p>
@@ -997,27 +1203,47 @@ export default function App() {
         </Modal>
       ) : null}
 
-      {dialog === "recover-switch" ? (
-        <Modal dismissible={!runningAny("recover-switch")} onClose={() => setDialog(null)} t={t} title={t("recovery.switchTitle")}>
+      {dialog === "recover-credentials" ? (
+        <Modal
+          dismissible={!runningAny("recover-credentials", "discard-credentials")}
+          error={dialogError}
+          onClose={() => {
+            setDiscardCredentialsConfirmation(false);
+            setDialog(null);
+          }}
+          t={t}
+          title={t("safety.credentialsTitle")}
+        >
           <div className="confirm-panel">
             <CircleAlert size={26} />
-            <p>{t("recovery.switchBody")}</p>
+            <p>{t("recovery.credentialsBody")}</p>
+            {discardCredentialsConfirmation ? <p>{t("recovery.credentialsDiscardWarning")}</p> : null}
             <div className="modal-actions">
-              <button className="button button-secondary" disabled={busy !== null} onClick={() => setDialog(null)} type="button">{t("common.cancel")}</button>
               <button
-                className="button button-primary"
+                className="button button-secondary"
                 disabled={busy !== null}
-                onClick={() =>
-                  void runVoidTask("recover-switch", api.recoverPendingSwitch).then((recovered) => {
-                    if (recovered) {
-                      setDialog(null);
-                      setNotice({ kind: "success", text: t("notice.switchRecovered") });
-                    }
-                  })
-                }
+                onClick={() => {
+                  setDiscardCredentialsConfirmation(false);
+                  setDialog(null);
+                }}
                 type="button"
               >
-                {t("recovery.recoverSafely")}
+                {t("common.cancel")}
+              </button>
+              {pendingCredentialsDiscardable ? (
+                <button
+                  className="button button-danger"
+                  disabled={busy !== null}
+                  onClick={() => void discardSavedCredentials()}
+                  type="button"
+                >
+                  {busy === "discard-credentials" ? <LoaderCircle className="spin" size={16} /> : <Trash2 size={16} />}
+                  {discardCredentialsConfirmation ? t("recovery.confirmDiscard") : t("recovery.discard")}
+                </button>
+              ) : null}
+              <button className="button button-primary" disabled={busy !== null} onClick={() => void recoverSavedCredentials()} type="button">
+                {busy === "recover-credentials" ? <LoaderCircle className="spin" size={16} /> : null}
+                {t("recovery.finishSave")}
               </button>
             </div>
           </div>
@@ -1027,6 +1253,7 @@ export default function App() {
       {dialog === "recover-reset-credit" ? (
         <Modal
           dismissible={!runningAny("recover-reset-credit", "discard-reset-credit")}
+          error={dialogError}
           onClose={() => {
             setDiscardConfirmation(false);
             setDialog(null);
@@ -1064,6 +1291,7 @@ export default function App() {
       {dialog === "reset" && resetAccount ? (
         <Modal
           dismissible={!runningAny("reset:")}
+          error={dialogError}
           onClose={() => {
             confirm.disarm();
             setDialog(null);
@@ -1150,7 +1378,17 @@ export default function App() {
         </Modal>
       ) : null}
 
-      {dialog === "wake" ? <WakeDialog flow={wakeFlow} accounts={accounts} busy={busy} startOAuth={startOAuth} t={t} /> : null}
+      {dialog === "wake" ? (
+        <WakeDialog
+          accounts={accounts}
+          busy={busy}
+          error={dialogError}
+          flow={wakeFlow}
+          quotaStatus={wakeQuotaStatus}
+          startOAuth={startOAuth}
+          t={t}
+        />
+      ) : null}
     </main>
   );
 }

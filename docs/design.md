@@ -92,9 +92,11 @@ it says nothing was changed, and its recovery dialog offers **Get GSwitch
   That state is the visible confirmation; do not insert a success banner above
   the account grid or reload the whole workspace before showing it. Other brief
   success and information messages use one compact floating notice without
-  moving the grid and dismiss themselves. Errors stay until dismissed. Focused
-  dialogs cover this notice; recovery and update actions use their own surfaces,
+  moving the grid and dismiss themselves. Errors stay until dismissed. Errors triggered from an open dialog render inline at the top of that dialog while suppressing the covered background toast; recovery and update actions use their own surfaces,
   and a copy action inside a dialog reports its result on its own button.
+  After a credential save succeeds, a failed account-state check stays visible
+  as a separate error: say that saving succeeded and offer Refresh without
+  asking the user to repeat the save.
 - Opening a dialog moves keyboard focus inside it. Tab stays inside, and closing
   restores focus to the launching control. A dialog cannot be dismissed while
   its non-cancellable action is in progress.
@@ -120,9 +122,7 @@ it says nothing was changed, and its recovery dialog offers **Get GSwitch
   batch operation runs in the background, with processed count in its toolbar
   control. Clicking that control opens details; closing the running details
   leaves the queue and polling active, so account actions remain available.
-  Completion changes the control to Wake results without opening a dialog or
-  taking focus. Done or closing completed details dismisses the one-time
-  results and restores Wake all. There is no result history. Only an explicit default-model rejection offers a compact,
+  Completion syncs account state first and restores the toolbar control to Wake all, exposing Wake results in the section heading without opening a dialog or taking focus. Each row shows both the Wake reply outcome and its separate quota refresh status, and cards with an issue keep a compact status strip with Details. A later accepted fresh quota reading clears that account's quota failure without another Wake. Closing details retains results while any follow-up quota read is pending; completed results clear only when every account replied and its quota update succeeded. There is no result history. Only an explicit default-model rejection offers a compact,
   account-specific manual retry with the older model in this dialog; cards do
   not carry a model selector. Quota reset times never imply Wake success.
 - Account removal confirms the email and workspace, and says once that it
@@ -148,8 +148,7 @@ it says nothing was changed, and its recovery dialog offers **Get GSwitch
   An unavailable result stays unknown. Stale data without a failure says
   "Quota awaiting update" in its details rather than claiming a failed refresh.
   A successful refresh clears the warning and historical labels. Actions stay
-  in the account menu, not in the warning details. Batch feedback describes
-  quota results only.
+  in the account menu, not in the warning details. Toolbar Refresh syncs local account state before refreshing quotas and summarizes the completed refresh; card refresh and idle window focus also keep local account state current.
 - A saved email can be copied from its card menu. Every saved ChatGPT account
   also keeps **Sign in again** in that menu, so recovery never depends on
   GSwitch diagnosing a failure correctly. After a confirmed authentication

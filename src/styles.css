@@ -998,6 +998,31 @@ summary:focus-visible {
 .credit-expiry:hover::after,
 .credit-expiry:focus-visible::after { opacity: 1; visibility: visible; }
 
+.card-wake-feedback {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 7px 9px;
+  border: 1px solid color-mix(in srgb, var(--warning) 36%, var(--border));
+  border-radius: 8px;
+  color: var(--text);
+  background: var(--warning-soft);
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.card-wake-feedback > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.card-wake-feedback .text-button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .text-button,
 .back-link {
   display: inline-flex;
@@ -1172,6 +1197,17 @@ summary:focus-visible {
   min-height: 29px;
   border-color: transparent;
   background: transparent;
+}
+
+.dialog-error {
+  margin: 16px 20px -4px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--border));
+  border-radius: 9px;
+  color: var(--danger);
+  background: var(--danger-soft);
+  font-size: 12px;
+  line-height: 1.45;
 }
 
 .add-methods,
