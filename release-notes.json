@@ -1,9 +1,15 @@
 {
-  "version": "1.0.36",
+  "version": "1.0.37",
   "en": [
-    "Updated bundled Rust dependencies to address two security advisories."
+    "Refresh now updates the current account, pending actions, and quota together.",
+    "Interrupted switches safely reconcile with the current Codex sign-in.",
+    "Start Wake again after completion, with per-account replies and quota updates shown separately.",
+    "Complete unfinished sign-in saves, discard obsolete recovery copies, and keep recovery errors visible."
   ],
   "zh-CN": [
-    "更新内置 Rust 依赖，修复两项安全公告涉及的问题。"
+    "刷新同时同步当前账户、待处理事项和额度。",
+    "未完成的切换会按 Codex 当前登录状态安全处理。",
+    "唤醒完成后可直接再次发起请求，逐个账户区分回复结果和额度更新。",
+    "支持完成未保存的登录、放弃过期恢复副本，并保留恢复过程中的错误提示。"
   ]
 }
