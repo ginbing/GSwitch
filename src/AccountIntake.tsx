@@ -426,14 +426,14 @@ export function useAccountIntake(input: Input) {
     startOAuth, openAddDialog, closeAddDialog, chooseImportFile, chooseMigrationFolder, scanMigration, confirmMigration, cancelOAuth, retryOAuthSave, submitJson, submitApiKey, openBrowser };
 }
 
-export function AccountIntakeDialog({ flow, busy, t }: {
-  flow: ReturnType<typeof useAccountIntake>; busy: string | null; t: Translator;
+export function AccountIntakeDialog({ flow, busy, error, t }: {
+  flow: ReturnType<typeof useAccountIntake>; busy: string | null; error?: string; t: Translator;
 }) {
   const { addMethod, setAddMethod, migrationPreview, migrationRoot, migrationSelection, setMigrationSelection, migrationScanned, oauth, oauthTarget, oauthStatusUnavailable, label, setLabel, jsonRef, apiKeyRef,
     startOAuth, openAddDialog, closeAddDialog, chooseImportFile, chooseMigrationFolder, scanMigration, confirmMigration, cancelOAuth, retryOAuthSave, submitJson, submitApiKey } = flow;
   const runningAny = (...keys: string[]) => busy !== null && keys.includes(busy);
   return (
-        <Modal dismissible={!runningAny("import", "migration-scan", "migration-import", "oauth", "oauth-cancel", "oauth-retry", "import-json", "import-key")} onClose={closeAddDialog} t={t} title={t(oauthTarget ? "oauth.reauthenticateTitle" : "add.title", oauthTarget ? { name: accountPrimaryName(oauthTarget) } : undefined)} wide>
+        <Modal dismissible={!runningAny("import", "migration-scan", "migration-import", "oauth", "oauth-cancel", "oauth-retry", "import-json", "import-key")} error={error} onClose={closeAddDialog} t={t} title={t(oauthTarget ? "oauth.reauthenticateTitle" : "add.title", oauthTarget ? { name: accountPrimaryName(oauthTarget) } : undefined)} wide>
           {addMethod === "start" ? (
             <AddAccountMethods
               busy={busy !== null}

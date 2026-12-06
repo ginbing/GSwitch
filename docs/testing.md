@@ -221,7 +221,12 @@ as applicable:
 - post-write identity confirmation using only a local `auth.json` reread;
 - verification failure restoring the previous credential only when the live
   file still equals GSwitch's write, otherwise preserving pending recovery;
-- interrupted-switch and pending-credential recovery;
+- pre-write failure retiring unwritten `pending_switch` without touching
+  `auth.json`, automatic read-only reconciliation of interrupted switches
+  (preserving newer `needs_apply` logins, external sign-ins, and external
+  sign-outs), unreadable or unidentified `auth.json` retaining `pending_switch`
+  and surfacing specific notices, and pending-credential recovery through the
+  safety banner and inline-error modal;
 - saved-account removal protecting the live identity, allowing removal of a
   non-current profile while Codex runs, leaving live `auth.json` untouched, and
   keeping lock and persistence failures actionable in the confirmation;
@@ -245,8 +250,16 @@ as applicable:
   minutes or once a quota window has reset, retries spaced from the last
   attempt, and failures only the user can fix left to the user; each card's
   "updated" age;
-- a one-account quota refresh updating its own projection without rebuilding
-  the workspace, and that account's busy state leaving unrelated cards usable;
+- full-state Refresh, card refresh, failed switches, and idle window focus
+  synchronizing `appSnapshot` alongside quota projections;
+- Wake's fixed minimal Responses payload, complete assistant reply confirmation,
+  active-token reread, available-quota and no-five-hour-window request paths,
+  externally owned no-refresh path, inactive authentication-only refresh,
+  no-retry sent-but-unconfirmed outcome, sequential queue continuation,
+  `current_account_id` tracking, `appSnapshot` sync before completion,
+  persistent **Wake all** toolbar action, per-card failure strip with
+  **Details**, **Wake results** section link, and separate Wake reply vs quota
+  refresh status;
 - quota bucket normalization and zero remaining;
 - cached and uncached refresh failures showing at most one quota warning per
   card, historical percentages and muted meters without a stale badge or

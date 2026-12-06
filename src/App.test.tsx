@@ -20,7 +20,7 @@ async function confirmResetRow(row = 0) {
 
 async function openWakeDetails() {
   expect(screen.queryByRole("dialog", { name: /^(Wake|唤醒)$/ })).not.toBeInTheDocument();
-  await userEvent.click(await screen.findByRole("button", { name: /^Waking ·|^Wake results$|^唤醒中 ·|^唤醒结果$/ }));
+  await userEvent.click(await screen.findByRole("button", { name: /^Waking \(|^Wake results$|^正在唤醒（|^唤醒结果$/ }));
 }
 
 const mocks = vi.hoisted(() => ({
@@ -43,7 +43,7 @@ const mocks = vi.hoisted(() => ({
   saveCurrentAccount: vi.fn(),
   enableAccountSwitching: vi.fn(),
   switchAccount: vi.fn(),
-  recoverPendingSwitch: vi.fn(),
+  recoverPendingCredentials: vi.fn(),
   removeSavedAccount: vi.fn(),
   accountQuota: vi.fn(),
   refreshAccountQuota: vi.fn(),
@@ -201,7 +201,7 @@ function prepareDefaults() {
   mocks.saveCurrentAccount.mockResolvedValue(chatAccount);
   mocks.enableAccountSwitching.mockResolvedValue(true);
   mocks.switchAccount.mockResolvedValue({ account: chatAccount });
-  mocks.recoverPendingSwitch.mockResolvedValue(undefined);
+  mocks.recoverPendingCredentials.mockResolvedValue(1);
   mocks.removeSavedAccount.mockResolvedValue(undefined);
   mocks.refreshAccountQuota.mockResolvedValue(staleQuota);
   mocks.redeemResetCredit.mockResolvedValue({
@@ -1033,8 +1033,7 @@ describe("GSwitch account workspace", () => {
       });
       if (action === "wake") {
         await act(async () => { await vi.advanceTimersByTimeAsync(500); });
-        const dialog = screen.getByRole("dialog", { name: "唤醒" });
-        await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "完成" })); });
+        expect(screen.queryByRole("dialog", { name: "唤醒" })).not.toBeInTheDocument();
       }
       expect(mocks.refreshAccountQuota).toHaveBeenCalledTimes(1);
       resetTime.focus();
@@ -1083,9 +1082,8 @@ describe("GSwitch account workspace", () => {
     render(<App />);
     const wakeButton = await screen.findByRole("button", { name: "Wake person@example.com" });
     await userEvent.click(wakeButton);
-    const firstDialog = await screen.findByRole("dialog", { name: "Wake" });
-    expect(await within(firstDialog).findByText("Succeeded")).toBeInTheDocument();
-    await userEvent.click(within(firstDialog).getByRole("button", { name: "Done" }));
+    expect(screen.queryByRole("dialog", { name: "Wake" })).not.toBeInTheDocument();
+    await screen.findByRole("button", { name: "Wake results" });
     expect(wakeButton).toBeEnabled();
     await userEvent.click(wakeButton);
     expect(mocks.startWake).toHaveBeenCalledTimes(2);
@@ -1133,7 +1131,13 @@ describe("GSwitch account workspace", () => {
   });
 
   it("identifies the current account in its disabled action", async () => {
-    mocks.listAccounts.mockResolvedValue([{ ...chatAccount, active: true }]);
+    const activeAccount = { ...chatAccount, active: true };
+    mocks.listAccounts.mockResolvedValue([activeAccount]);
+    mocks.liveAccount.mockResolvedValue({
+      status: "ready",
+      credential_store: "file",
+      account: activeAccount,
+    });
     render(<App />);
 
     const current = await screen.findByRole("button", { name: "Current account: person@example.com" });
@@ -1443,7 +1447,7 @@ describe("GSwitch account workspace", () => {
     expect(within(failedCard as HTMLElement).getByRole("button", { name: "Quota update failed for person3@example.com" })).toBeInTheDocument();
     expect(failedCard).toHaveTextContent("GSwitch could not update this quota. Try again later.");
     expect(failedCard).toHaveTextContent("Last 30%");
-    expect(mocks.appSnapshot).toHaveBeenCalledOnce();
+    expect(mocks.appSnapshot).toHaveBeenCalledTimes(2);
   });
 
   it("keeps failed quota values visibly historical and makes sign-in the primary action for a rejected sign-in", async () => {
@@ -1679,7 +1683,7 @@ describe("GSwitch account workspace", () => {
     await userEvent.click(screen.getByRole("button", { name: "Refresh person@example.com" }));
 
     await waitFor(() => expect(mocks.refreshAccountQuota).toHaveBeenCalledWith("account-1", true));
-    expect(mocks.appSnapshot).toHaveBeenCalledTimes(1);
+    expect(mocks.appSnapshot).toHaveBeenCalledTimes(2);
     expect(screen.getByRole("heading", { name: "person@example.com" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "other@example.com" })).toBeInTheDocument();
   });
@@ -1761,7 +1765,7 @@ describe("GSwitch account workspace", () => {
     ["account_needs_sign_in", /needs sign-in again/],
     ["file_store_required", /Enable file-backed Codex credentials/],
     ["credentials_changed", /Codex credentials changed during the switch/],
-    ["recovery_required", /Complete the protected switch recovery/],
+    ["recovery_required", /Resolve the recovery notice above/],
     ["codex_app_server_unavailable", /could not start the Codex CLI service/],
     ["codex_config_unavailable", /could not finish checking Codex settings/],
     ["codex_config_cleanup_failed", /could not finish the local Codex check/],
@@ -2352,7 +2356,7 @@ describe("GSwitch account workspace", () => {
     });
     render(<App />);
     await screen.findByRole("heading", { name: "person@example.com" });
-    await userEvent.click(screen.getByRole("button", { name: "全部唤醒" }));
+    await userEvent.click(screen.getByRole("button", { name: "唤醒全部" }));
     await openWakeDetails();
     expect(await screen.findByText("请求参数未被接受。 (HTTP 400)")).toBeInTheDocument();
   });
@@ -2374,7 +2378,7 @@ describe("GSwitch account workspace", () => {
     });
     render(<App />);
     await screen.findByRole("heading", { name: "person@example.com" });
-    await userEvent.click(screen.getByRole("button", { name: "全部唤醒" }));
+    await userEvent.click(screen.getByRole("button", { name: "唤醒全部" }));
     await openWakeDetails();
     const dialog = await screen.findByRole("dialog", { name: "唤醒" });
     expect(await within(dialog).findByText("已唤醒 1 · 失败 1")).toBeInTheDocument();
@@ -2491,7 +2495,7 @@ describe("GSwitch account workspace", () => {
       const wakeControl = screen.getByRole("button", { name: "Wake all" });
       await act(async () => { fireEvent.click(wakeControl); });
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-      expect(wakeControl).toHaveAccessibleName("Waking · 0 processed");
+      expect(wakeControl).toHaveAccessibleName("Waking (0)");
 
       await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Refresh person@example.com" })); });
       expect(mocks.refreshAccountQuota).toHaveBeenCalledWith(chatAccount.id, true);
@@ -2506,7 +2510,7 @@ describe("GSwitch account workspace", () => {
       expect(wakeControl).toHaveFocus();
       mocks.wakeOperation.mockResolvedValue({ id: "wake-all", status: "running", results: [result] });
       await act(async () => { await vi.advanceTimersByTimeAsync(500); });
-      expect(wakeControl).toHaveAccessibleName("Waking · 1 processed");
+      expect(wakeControl).toHaveAccessibleName("Waking (1)");
 
       // Reopening the operation does not submit another request, including from a card.
       await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Wake person@example.com" })); });
@@ -2527,16 +2531,18 @@ describe("GSwitch account workspace", () => {
       expect(screen.getByRole("dialog", { name: "Add a Codex account" })).toBe(addDialog);
       expect(document.activeElement).toBe(focused);
       expect(screen.queryByRole("dialog", { name: "Wake" })).not.toBeInTheDocument();
-      expect(wakeControl).toHaveAccessibleName("Wake results");
+      expect(wakeControl).toHaveAccessibleName("Wake all");
+      expect(screen.getByRole("button", { name: "Wake results" })).toBeInTheDocument();
       expect(mocks.startWakeAll).toHaveBeenCalledOnce();
       expect(mocks.wakeOperation).toHaveBeenCalledTimes(2);
 
       await act(async () => { fireEvent.keyDown(addDialog, { key: "Escape" }); });
-      await act(async () => { fireEvent.click(wakeControl); });
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Wake results" })); });
       dialog = screen.getByRole("dialog", { name: "Wake" });
       expect(within(dialog).getByText("1 succeeded")).toBeInTheDocument();
       await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Close Wake" })); });
       expect(wakeControl).toHaveAccessibleName("Wake all");
+      expect(screen.queryByRole("button", { name: "Wake results" })).not.toBeInTheDocument();
     } finally {
       cleanup();
       vi.useRealTimers();
@@ -2792,5 +2798,189 @@ describe("GSwitch account workspace", () => {
     expect(await screen.findByText("Restart GSwitch to finish updating")).toBeInTheDocument();
     await userEvent.click(await screen.findByRole("button", { name: "Restart now" }));
     expect(updaterMocks.relaunch).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["credential_unreadable", /current sign-in file could not be read/],
+    ["identity_unverified", /could not be matched to a supported account identity/],
+    ["state_unavailable", /could not finish checking local account state/],
+  ] as const)(
+    "surfaces a %s live-account notice and refreshes state on demand",
+    async (status, expectedBody) => {
+      mocks.listAccounts.mockResolvedValue([{ ...chatAccount, active: true }]);
+      mocks.liveAccount
+        .mockResolvedValueOnce({ status, credential_store: "file" })
+        .mockResolvedValue({ status: "ready", credential_store: "file", account: { ...chatAccount, active: true } });
+      mocks.accountQuota.mockResolvedValue(currentQuota(75));
+      mocks.refreshAccountQuota.mockImplementation(async () => currentQuota(80, Date.now()));
+      render(<App />);
+
+      expect(await screen.findByText("Current Codex account could not be confirmed")).toBeInTheDocument();
+      expect(screen.getByText(expectedBody)).toBeInTheDocument();
+      // A stale stored active flag must not mark the card active while live state is unavailable.
+      expect(screen.getByRole("button", { name: "Switch to person@example.com" })).toBeEnabled();
+
+      const safety = screen.getByText("Current Codex account could not be confirmed").closest(".safety-notice") as HTMLElement;
+      await userEvent.click(within(safety).getByRole("button", { name: "Refresh" }));
+
+      await waitFor(() =>
+        expect(screen.queryByText("Current Codex account could not be confirmed")).not.toBeInTheDocument(),
+      );
+      expect(screen.getByRole("button", { name: "Current account: person@example.com" })).toBeDisabled();
+      expect(await screen.findByText("Refreshed account state and quota (1).")).toBeInTheDocument();
+    },
+  );
+
+  it("recovers pending saved credentials through the safety banner and keeps modal errors visible inside the dialog", async () => {
+    let pendingCount = 2;
+    mocks.appSnapshot.mockImplementation(async () => ({
+      storage: { status: "ready" },
+      accounts: [chatAccount],
+      pending_credentials: pendingCount,
+      runtime: await mocks.runtimeInfo(),
+      live: await mocks.liveAccount(),
+    }));
+    mocks.accountQuota.mockResolvedValue(currentQuota(50));
+    mocks.recoverPendingCredentials
+      .mockRejectedValueOnce(new Error("Account store lock is unavailable"))
+      .mockImplementation(async () => {
+        pendingCount = 0;
+        return 2;
+      });
+    render(<App />);
+
+    expect(await screen.findByText("Unfinished sign-in save")).toBeInTheDocument();
+    expect(screen.getByText(/kept a recovery copy of validated sign-in credentials \(2\)/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Finish saving" }));
+
+    const dialog = await screen.findByRole("dialog", { name: "Unfinished sign-in save" });
+    await userEvent.click(within(dialog).getByRole("button", { name: "Finish saving" }));
+
+    const modalAlert = await within(dialog).findByRole("alert");
+    expect(modalAlert).toHaveTextContent("GSwitch could not complete this action.");
+    expect(document.querySelector(".toast")).toBeNull();
+
+    await userEvent.click(within(dialog).getByRole("button", { name: "Finish saving" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Unfinished sign-in save" })).not.toBeInTheDocument());
+    expect(screen.queryByText("Unfinished sign-in save")).not.toBeInTheDocument();
+    expect(await screen.findByText("Saved recovered credentials (2).")).toBeInTheDocument();
+  });
+
+  it("syncs appSnapshot on window focus when idle and reloads snapshot immediately after a failed switch", async () => {
+    const secondAccount = { ...chatAccount, id: "account-2", email: "second@example.com", active: false };
+    mocks.listAccounts
+      .mockResolvedValueOnce([chatAccount])
+      .mockResolvedValue([chatAccount, secondAccount]);
+    mocks.accountQuota.mockImplementation(async (id: string) => ({ ...currentQuota(60), account_id: id }));
+    render(<App />);
+
+    await screen.findByRole("heading", { name: "person@example.com" });
+    expect(screen.queryByRole("heading", { name: "second@example.com" })).not.toBeInTheDocument();
+
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(await screen.findByRole("heading", { name: "second@example.com" })).toBeInTheDocument();
+
+    mocks.liveAccount.mockResolvedValue({ status: "unknown_account", credential_store: "file" });
+    mocks.switchAccount.mockRejectedValueOnce({ code: "credentials_changed" });
+    await userEvent.click(screen.getByRole("button", { name: "Switch to second@example.com" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Codex credentials changed during the switch/);
+    expect(await screen.findByText("This Codex account is not saved")).toBeInTheDocument();
+  });
+
+  it("keeps Wake all ready for a second run after completion, separates Wake reply from quota status, and surfaces per-card problem details", async () => {
+    const secondAccount = { ...chatAccount, id: "account-2", email: "second@example.com" };
+    const initialFetchedAt = Date.now() - 10_000;
+    mocks.listAccounts.mockResolvedValue([chatAccount, secondAccount]);
+    mocks.accountQuota.mockImplementation(async (id: string) => ({ ...currentQuota(50, initialFetchedAt), account_id: id }));
+    mocks.refreshAccountQuota.mockImplementation(async (id: string) => {
+      if (id === "account-1") {
+        return { ...currentQuota(90, Date.now() + 1_000), account_id: id };
+      }
+      throw { code: "network" };
+    });
+
+    let resolveSnapshotSync: (() => void) | undefined;
+    let syncBarrierActive = false;
+    mocks.appSnapshot.mockImplementation(async () => {
+      if (syncBarrierActive) {
+        await new Promise<void>((resolve) => { resolveSnapshotSync = resolve; });
+      }
+      return {
+        storage: { status: "ready" },
+        accounts: await mocks.listAccounts(),
+        runtime: await mocks.runtimeInfo(),
+        live: await mocks.liveAccount(),
+      };
+    });
+
+    let resolvePoll: ((value: unknown) => void) | undefined;
+    mocks.wakeOperation.mockImplementationOnce(
+      () => new Promise((resolve) => { resolvePoll = resolve; }),
+    );
+
+    render(<App />);
+    await screen.findByRole("heading", { name: "2 saved accounts" });
+
+    const toolbarWake = screen.getByRole("button", { name: "Wake all" });
+    await userEvent.click(toolbarWake);
+    expect(toolbarWake).toHaveAccessibleName("Waking (0)");
+
+    syncBarrierActive = true;
+    await waitFor(() => expect(resolvePoll).toBeDefined());
+    resolvePoll?.({
+      id: "wake-all",
+      status: "completed",
+      results: [
+        { account_id: "account-1", label: "Personal", result: "reply_received", request_state: "sent" },
+        { account_id: "account-2", label: "Second", result: "rate_limited", request_state: "sent", http_status: 429 },
+      ],
+    });
+
+    // Completion waits for appSnapshot sync before restoring Wake all or firing completion notice.
+    await waitFor(() => expect(resolveSnapshotSync).toBeDefined());
+    expect(toolbarWake).toHaveAccessibleName("Waking (0)");
+    syncBarrierActive = false;
+    resolveSnapshotSync?.();
+
+    await waitFor(() => expect(toolbarWake).toHaveAccessibleName("Wake all"));
+    expect(await screen.findByRole("button", { name: "Wake results" })).toBeInTheDocument();
+
+    const problemCard = screen.getByRole("heading", { name: "second@example.com" }).closest("article") as HTMLElement;
+    await waitFor(() =>
+      expect(problemCard).toHaveTextContent("Limit reached. Try later. (HTTP 429) · Quota update failed"),
+    );
+    const cleanCard = screen.getByRole("heading", { name: "person@example.com" }).closest("article") as HTMLElement;
+    expect(cleanCard.querySelector(".card-wake-feedback")).toBeNull();
+
+    const feedbackStrip = problemCard.querySelector(".card-wake-feedback") as HTMLElement;
+    await userEvent.click(within(feedbackStrip).getByRole("button", { name: "Details" }));
+
+    const dialog = await screen.findByRole("dialog", { name: "Wake" });
+    expect(within(dialog).getByText("Succeeded")).toBeInTheDocument();
+    await waitFor(() => expect(within(dialog).getByText("Quota updated")).toBeInTheDocument());
+    expect(within(dialog).getByText("Quota update failed")).toBeInTheDocument();
+
+    // Closing when an account had an issue keeps the card strip and Wake results available,
+    // while clicking toolbar Wake all starts a fresh Wake instead of reopening old results.
+    await userEvent.click(within(dialog).getByRole("button", { name: "Done" }));
+    expect(screen.queryByRole("dialog", { name: "Wake" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Wake results" })).toBeInTheDocument();
+    expect(problemCard.querySelector(".card-wake-feedback")).not.toBeNull();
+
+    mocks.wakeOperation.mockResolvedValue({
+      id: "wake-all-2",
+      status: "running",
+      current_account_id: "account-2",
+      results: [],
+    });
+    mocks.startWakeAll.mockResolvedValueOnce({ operation_id: "wake-all-2" });
+    await userEvent.click(toolbarWake);
+    expect(mocks.startWakeAll).toHaveBeenCalledTimes(2);
+    await waitFor(() =>
+      expect(within(problemCard).getByRole("button", { name: "Wake second@example.com" })).toBeDisabled(),
+    );
   });
 });

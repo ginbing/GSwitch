@@ -4,6 +4,7 @@ import type { ResetCreditFailure, ResetCreditFailureCode } from "./types";
 export interface Notice {
   kind: "success" | "error" | "info";
   text: string;
+  target?: string;
 }
 
 const resetFailureCodes = new Set<ResetCreditFailureCode>([
@@ -36,10 +37,13 @@ export function friendlyError(t: Translator, error: unknown, fallback = t("error
   if (/Quit Codex|Codex is running|external Codex|Unable to reliably inspect/i.test(message)) {
     return t("error.quitCodex");
   }
-  if (/recovery/i.test(message)) {
+  if (/A recovery copy was kept/i.test(message)) {
+    return t("error.pendingCredentialSave");
+  }
+  if (/could not confirm the current Codex account|recovery/i.test(message)) {
     return t("error.resolveRecovery");
   }
-  if (/file-backed|file store|required/i.test(message)) {
+  if (/file-backed|file store/i.test(message)) {
     return t("error.enableFileStore");
   }
   if (/No account files were selected/i.test(message)) {

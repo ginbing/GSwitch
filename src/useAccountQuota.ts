@@ -86,13 +86,14 @@ export function useAccountQuota({ accounts, activeId, enabled }: Input) {
 
   // A new revision (a changed credential or saved reset-credit list) supersedes
   // earlier requests and errors. The account's last reading stays current.
-  useLayoutEffect(() => {
-    const retained = new Set(accounts.filter(account => account.kind === "chat_gpt").map(account => account.id));
+  const syncAccounts = useCallback((nextAccounts: AccountView[], nextActiveId: string | undefined, nextEnabled: boolean) => {
+    inputs.current = { accounts: nextAccounts, activeId: nextActiveId, enabled: nextEnabled };
+    const retained = new Set(nextAccounts.filter(account => account.kind === "chat_gpt").map(account => account.id));
     const changed = new Set<string>();
     for (const id of members.current.keys()) {
       if (!retained.has(id)) { members.current.delete(id); requests.current.delete(id); lastAttempt.current.delete(id); }
     }
-    for (const account of accounts) {
+    for (const account of nextAccounts) {
       if (account.kind !== "chat_gpt") continue;
       const previous = members.current.get(account.id);
       if (!previous || previous.revision !== (account.revision ?? 0)) {
@@ -101,14 +102,18 @@ export function useAccountQuota({ accounts, activeId, enabled }: Input) {
         requests.current.delete(account.id); lastAttempt.current.delete(account.id);
       }
     }
-    if (!enabled) for (const member of members.current.values()) member.epoch = ++epoch.current;
-    if (!enabled) requests.current.clear();
+    if (!nextEnabled) for (const member of members.current.values()) member.epoch = ++epoch.current;
+    if (!nextEnabled) requests.current.clear();
     const next: View = {
       quotas: Object.fromEntries(Object.entries(held.current.quotas).filter(([id]) => retained.has(id))),
       failures: Object.fromEntries(Object.entries(held.current.failures).filter(([id]) => retained.has(id) && !changed.has(id))),
     };
     held.current = next; setView(next);
-  }, [accounts, enabled]);
+  }, []);
+
+  useLayoutEffect(() => {
+    syncAccounts(accounts, activeId, enabled);
+  }, [accounts, activeId, enabled, syncAccounts]);
 
   const refresh = useCallback((id: string, background = false): Promise<QuotaView | undefined> => {
     const member = members.current.get(id);
@@ -224,18 +229,18 @@ export function useAccountQuota({ accounts, activeId, enabled }: Input) {
   }, [invalidate, receive]);
 
   const refreshAll = useCallback(async () => {
-    if (batch.current) return { failures: 0 };
+    if (batch.current || !inputs.current.enabled) return { failures: 0, total: 0 };
     const targets = inputs.current.accounts.filter(account => account.kind === "chat_gpt");
-    if (!targets.length) return { failures: 0 };
+    if (!targets.length) return { failures: 0, total: 0 };
     batch.current = true;
     setProgress({ done: 0, total: targets.length });
     try {
       const results = await Promise.allSettled(targets.map(account => refresh(account.id).finally(() => {
         if (mounted.current) setProgress(current => current && { ...current, done: current.done + 1 });
       })));
-      return { failures: results.filter(result => result.status === "rejected").length };
+      return { failures: results.filter(result => result.status === "rejected").length, total: targets.length };
     } finally { batch.current = false; if (mounted.current) setProgress(null); }
   }, [refresh]);
 
-  return { quotas: view.quotas, failures: view.failures, now, progress, refresh, refreshAll, refreshAfterChange, invalidate, applyReset };
+  return { quotas: view.quotas, failures: view.failures, now, progress, refresh, refreshAll, refreshAfterChange, invalidate, applyReset, syncAccounts };
 }

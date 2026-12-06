@@ -451,6 +451,13 @@ impl AppState {
         Ok(store.pending_switch.is_some())
     }
 
+    pub fn pending_credential_count(&self) -> Result<u32, String> {
+        storage::pending_credentials::<PendingCredential>(&self.pending_dir)?
+            .len()
+            .try_into()
+            .map_err(|_| "Pending credential count overflow".to_string())
+    }
+
     /// Exposes which saved account has a reset needing recovery, and whether
     /// retrying can no longer help. The selected provider credit and
     /// idempotency key never leave Rust-owned storage.
@@ -1129,6 +1136,40 @@ impl AppState {
             .map_err(|_| "Account store lock is unavailable".to_string())?;
         let mut candidate = store.clone();
         candidate.active_account_id = active_account_id;
+        candidate.pending_switch = None;
+        self.persist_candidate(&store, &mut candidate)?;
+        *store = candidate;
+        Ok(())
+    }
+
+    /// Settle only GSwitch's bookkeeping from an identity-checked live read.
+    /// A newer saved login is never replaced or marked applied by this read.
+    pub fn settle_pending_switch_under_operation(
+        &self,
+        _operation: &OperationGuard<'_>,
+        current: Option<(&AccountIdentity, &Value)>,
+    ) -> Result<(), String> {
+        let mut store = self
+            .store
+            .lock()
+            .map_err(|_| "Account store lock is unavailable".to_string())?;
+        if store.pending_switch.is_none() {
+            return Ok(());
+        }
+        let mut candidate = store.clone();
+        candidate.active_account_id = None;
+        if let Some((identity, credential)) = current {
+            if let Some(account) = candidate
+                .accounts
+                .iter_mut()
+                .find(|account| account.identity.as_ref() == Some(identity))
+            {
+                candidate.active_account_id = Some(account.id.clone());
+                if account.credential == *credential {
+                    account.needs_apply = false;
+                }
+            }
+        }
         candidate.pending_switch = None;
         self.persist_candidate(&store, &mut candidate)?;
         *store = candidate;

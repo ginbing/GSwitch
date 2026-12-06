@@ -312,6 +312,7 @@ fn run_targets(
                 let _ = state.mark_sign_in_required(&operation, &target.id, generation);
             }
         }
+        view.current_account_id = None;
         view.results.push(WakeAccountResult {
             account_id: target.id.clone(),
             label: target.label.clone(),
@@ -993,6 +994,147 @@ mod tests {
                 .credential,
             credential("refreshed")
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tracks_current_account_while_running_and_clears_it_on_completion_or_cancel() {
+        let (state, root) = temp_state("current-account");
+        let first_id = save(&state, "first");
+        let second_id = {
+            let operation = state.acquire_operation().expect("operation");
+            state
+                .upsert_under_operation(
+                    &operation,
+                    crate::accounts::AccountDraft {
+                        label: None,
+                        default_label: "second@example.com".into(),
+                        kind: AccountKind::ChatGpt,
+                        email: Some("second@example.com".into()),
+                        plan_type: Some("plus".into()),
+                        workspace_name: Some("second".into()),
+                        account_structure: Some("workspace".into()),
+                        identity: AccountIdentity::ChatGpt {
+                            user_id: "second-user".into(),
+                            workspace_id: Some("second-workspace".into()),
+                        },
+                        credential: {
+                            use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+                            let claims = URL_SAFE_NO_PAD.encode(
+                                serde_json::to_vec(&json!({
+                                    "https://api.openai.com/auth": {
+                                        "chatgpt_user_id": "second-user",
+                                        "chatgpt_account_id": "second-workspace",
+                                    }
+                                }))
+                                .expect("claims"),
+                            );
+                            json!({
+                                "auth_mode": "chatgpt",
+                                "tokens": {
+                                    "access_token": "second",
+                                    "refresh_token": "refresh-token",
+                                    "id_token": format!("header.{claims}.signature"),
+                                },
+                            })
+                        },
+                    },
+                )
+                .expect("save second")
+                .id
+        };
+
+        let op_id = Uuid::new_v4().to_string();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        state
+            .insert_wake_operation(
+                WakeOperationView {
+                    id: op_id.clone(),
+                    status: WakeOperationStatus::Running,
+                    alternate_model: false,
+                    current_account_id: None,
+                    results: Vec::new(),
+                },
+                cancelled.clone(),
+            )
+            .expect("insert");
+        let mut observed_during_send = Vec::new();
+        let mut transport = ScriptedWake {
+            live: vec![ExternalCredentialState::NotRunning],
+            send: Box::new(|_| {
+                let view = state.wake_operation(&op_id).expect("view");
+                observed_during_send.push(view.current_account_id);
+                Ok(())
+            }),
+            refreshed: None,
+            refreshes: 0,
+        };
+        let targets = vec![
+            WakeTarget {
+                id: first_id.clone(),
+                label: "user@example.com".into(),
+            },
+            WakeTarget {
+                id: second_id.clone(),
+                label: "second@example.com".into(),
+            },
+        ];
+        run_targets(
+            &state,
+            &op_id,
+            &targets,
+            &cancelled,
+            WakeModel::Default,
+            &mut transport,
+        )
+        .expect("run targets");
+        drop(transport);
+        assert_eq!(
+            observed_during_send,
+            vec![Some(first_id.clone()), Some(second_id.clone())]
+        );
+        let completed = state.wake_operation(&op_id).expect("completed");
+        assert_eq!(completed.status, WakeOperationStatus::Completed);
+        assert_eq!(completed.current_account_id, None);
+
+        let cancel_op = Uuid::new_v4().to_string();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        state
+            .insert_wake_operation(
+                WakeOperationView {
+                    id: cancel_op.clone(),
+                    status: WakeOperationStatus::Running,
+                    alternate_model: false,
+                    current_account_id: None,
+                    results: Vec::new(),
+                },
+                cancel_flag.clone(),
+            )
+            .expect("insert cancel op");
+        let mut transport = ScriptedWake {
+            live: vec![ExternalCredentialState::NotRunning],
+            send: Box::new(|_| {
+                cancel_flag.store(true, Ordering::SeqCst);
+                Ok(())
+            }),
+            refreshed: None,
+            refreshes: 0,
+        };
+        run_targets(
+            &state,
+            &cancel_op,
+            &targets,
+            &cancel_flag,
+            WakeModel::Default,
+            &mut transport,
+        )
+        .expect("run cancelled targets");
+        drop(transport);
+        let stopped = state.wake_operation(&cancel_op).expect("stopped");
+        assert_eq!(stopped.status, WakeOperationStatus::Cancelled);
+        assert_eq!(stopped.current_account_id, None);
+        assert_eq!(stopped.results.len(), 2);
+        assert_eq!(stopped.results[1].result, WakeResultKind::Cancelled);
         let _ = std::fs::remove_dir_all(root);
     }
 }

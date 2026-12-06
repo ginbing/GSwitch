@@ -264,6 +264,8 @@ export function AccountCard({
   globalBusy,
   onSwitch,
   onWake,
+  wakeFeedback,
+  onWakeDetails,
   onRefresh,
   onReset,
   resetRecoveryRequired,
@@ -287,6 +289,8 @@ export function AccountCard({
   globalBusy: boolean;
   onSwitch: () => void;
   onWake: () => void;
+  wakeFeedback?: { text: string; quota: string };
+  onWakeDetails?: () => void;
   onRefresh: () => void;
   onReset: () => void;
   resetRecoveryRequired: boolean;
@@ -400,6 +404,16 @@ export function AccountCard({
             ) : null}
             {credits?.nearest_expiry ? <small className="credit-expiry" tabIndex={0} data-full-time={formatDateTime(credits.nearest_expiry, formatLocale)} aria-label={t("credit.earliest", { time: formatDateTime(credits.nearest_expiry, formatLocale) })}>{formatCompactExpiry(credits.nearest_expiry, formatLocale)}</small> : null}
           </div>
+          {wakeFeedback ? (
+            <div className="card-wake-feedback" role="status">
+              <span>{wakeFeedback.text} · {wakeFeedback.quota}</span>
+              {onWakeDetails ? (
+                <button className="text-button" onClick={onWakeDetails} type="button">
+                  {t("wake.viewDetails")}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
         </>
       )}
 

@@ -44,7 +44,8 @@ idempotency key remain in Rust-owned storage.
 
 Interrupted credential saves use separate owner-only files in
 `pending-credentials/`, so a recovery copy does not depend on the account file
-being writable. The explicit recovery command returns only a recovered count;
+being writable. `AppSnapshot` exposes only the pending file count, and the
+explicit recovery command returns only a recovered count;
 Rust verifies each document's stable identity and the recorded account
 generation before a store commit, then deletes the entry. Neither the entries
 nor their references are IPC values.
@@ -72,8 +73,8 @@ Keep the backend flat and organized by concrete responsibility:
 - `migration.rs`: one-shot, allowlisted local Codex/Cockpit discovery,
   read-only envelope decoding, sanitized previews, and revalidated handoff to
   `intake.rs`;
-- `switching.rs`: live-account reconciliation, file-store enablement, switching,
-  removal, and interrupted-switch recovery;
+- `switching.rs`: live-account inspection, automatic read-only interrupted-switch
+  reconciliation, file-store enablement, switching, and removal;
 - `quota.rs`: quota normalization/cache, the managed refresh shared by switch,
   quota, and Wake, reset-credit selection, redemption, and redemption recovery;
 - `wake.rs`: Wake policy, narrow Responses transport, sequential Wake All,
@@ -142,9 +143,10 @@ the Rust operation mutex or cross-process lock. Automatic quota reads release
 that lock during network waiting and reacquire it only to commit a projection
 after checking the saved credential generation. Wake requests likewise hold no
 lock; Wake waits for it only to run an isolated refresh or to mark the rejected
-credential generation as needing sign-in. React keeps point-operation state local: a single-account quota refresh
-replaces only that account's quota projection, while a full workspace reload is
-reserved for initial state or a real topology change. When a reload reads saved
+credential generation as needing sign-in, and exposes `current_account_id` while
+an account is actively waking. Toolbar Refresh, card refresh, failed switches,
+Wake completion, and idle window focus reload `AppSnapshot` in place while
+preserving card order. When a reload reads saved
 projections, a newer saved projection replaces the in-memory one and an older
 one does not.
 

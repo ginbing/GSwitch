@@ -19,57 +19,86 @@ const CONFIG_STORE_KEY: &str = "cli_auth_credentials_store";
 
 pub fn live_account(state: &AppState) -> Result<LiveAccountView, String> {
     if state.recovery_required() {
-        return Ok(LiveAccountView {
-            status: LiveAccountStatus::RecoveryRequired,
-            credential_store: CredentialStoreMode::Unknown,
-            account: None,
-            message: Some(
-                "GSwitch account storage needs recovery before it can inspect or change Codex accounts"
-                    .into(),
-            ),
-        });
+        return Ok(unavailable_live(
+            LiveAccountStatus::RecoveryRequired,
+            CredentialStoreMode::Unknown,
+        ));
     }
-
-    let codex_home = codex::codex_home()?;
-    let credential_store = codex::credential_store_mode(&codex_home)?;
-
-    if state.has_pending_switch()? {
-        return Ok(LiveAccountView {
-            status: LiveAccountStatus::RecoveryRequired,
-            credential_store,
-            account: None,
-            message: Some(
-                "A previous switch needs recovery before GSwitch can change accounts".into(),
-            ),
-        });
-    }
-
-    if credential_store != CredentialStoreMode::File {
-        return Ok(LiveAccountView {
-            status: LiveAccountStatus::FileStoreRequired,
-            credential_store,
-            account: None,
-            message: Some("Enable file-backed Codex credentials before switching accounts".into()),
-        });
-    }
-
-    let Some(credential) = codex::read_optional_auth_document(&codex_home)? else {
-        return Ok(LiveAccountView {
-            status: LiveAccountStatus::NotSignedIn,
-            credential_store,
-            account: None,
-            message: None,
-        });
+    let Ok(codex_home) = codex::codex_home() else {
+        return Ok(unavailable_live(
+            LiveAccountStatus::StateUnavailable,
+            CredentialStoreMode::Unknown,
+        ));
     };
-    let kind = document_kind(&credential)?;
-    let identity = derive_identity(&kind, &credential)?;
-    let Some(mut account) = state.account_by_identity(&identity)? else {
-        return Ok(LiveAccountView {
-            status: LiveAccountStatus::UnknownAccount,
+    let Ok(credential_store) = codex::credential_store_mode(&codex_home) else {
+        return Ok(unavailable_live(
+            LiveAccountStatus::StateUnavailable,
+            CredentialStoreMode::Unknown,
+        ));
+    };
+    live_account_at(state, &codex_home, credential_store)
+}
+
+fn unavailable_live(
+    status: LiveAccountStatus,
+    credential_store: CredentialStoreMode,
+) -> LiveAccountView {
+    LiveAccountView {
+        status,
+        credential_store,
+        account: None,
+        message: None,
+    }
+}
+
+fn live_account_at(
+    state: &AppState,
+    codex_home: &std::path::Path,
+    credential_store: CredentialStoreMode,
+) -> Result<LiveAccountView, String> {
+    if credential_store != CredentialStoreMode::File {
+        return Ok(unavailable_live(
+            LiveAccountStatus::FileStoreRequired,
             credential_store,
-            account: None,
-            message: Some("Save the current Codex account before replacing its credentials".into()),
-        });
+        ));
+    }
+    if state.has_pending_switch()? {
+        let Ok(operation) = state.acquire_operation() else {
+            return Ok(unavailable_live(
+                LiveAccountStatus::StateUnavailable,
+                credential_store,
+            ));
+        };
+        if let Err(status) = settle_pending_switch_at(state, &operation, codex_home) {
+            return Ok(unavailable_live(status, credential_store));
+        }
+    }
+    let credential = match codex::read_optional_auth_document(codex_home) {
+        Ok(Some(credential)) => credential,
+        Ok(None) => {
+            return Ok(unavailable_live(
+                LiveAccountStatus::NotSignedIn,
+                credential_store,
+            ))
+        }
+        Err(_) => {
+            return Ok(unavailable_live(
+                LiveAccountStatus::CredentialUnreadable,
+                credential_store,
+            ))
+        }
+    };
+    let Ok((_, identity)) = credential_identity(&credential) else {
+        return Ok(unavailable_live(
+            LiveAccountStatus::IdentityUnverified,
+            credential_store,
+        ));
+    };
+    let Some(mut account) = state.account_by_identity(&identity)? else {
+        return Ok(unavailable_live(
+            LiveAccountStatus::UnknownAccount,
+            credential_store,
+        ));
     };
     account.active = true;
     Ok(LiveAccountView {
@@ -78,6 +107,44 @@ pub fn live_account(state: &AppState) -> Result<LiveAccountView, String> {
         account: Some(account),
         message: None,
     })
+}
+
+/// Read the real file twice, then settle only GSwitch's interrupted intent.
+/// This never writes auth.json, refreshes tokens, or assumes an account's
+/// remote sign-in is valid. External sign-ins and sign-outs remain in place.
+fn settle_pending_switch_at(
+    state: &AppState,
+    operation: &OperationGuard<'_>,
+    codex_home: &std::path::Path,
+) -> Result<(), LiveAccountStatus> {
+    if state
+        .pending_switch_under_operation(operation)
+        .map_err(|_| LiveAccountStatus::StateUnavailable)?
+        .is_none()
+    {
+        return Ok(());
+    }
+    let current = codex::read_optional_auth_document(codex_home)
+        .map_err(|_| LiveAccountStatus::CredentialUnreadable)?;
+    let identity = current
+        .as_ref()
+        .map(credential_identity)
+        .transpose()
+        .map_err(|_| LiveAccountStatus::IdentityUnverified)?;
+    let confirmed = codex::read_optional_auth_document(codex_home)
+        .map_err(|_| LiveAccountStatus::CredentialUnreadable)?;
+    if current != confirmed {
+        return Err(LiveAccountStatus::StateUnavailable);
+    }
+    state
+        .settle_pending_switch_under_operation(
+            operation,
+            identity
+                .as_ref()
+                .zip(current.as_ref())
+                .map(|((_, identity), credential)| (identity, credential)),
+        )
+        .map_err(|_| LiveAccountStatus::StateUnavailable)
 }
 
 pub fn save_current_account(state: &AppState) -> Result<AccountView, String> {
@@ -294,20 +361,20 @@ pub(crate) fn switch_under_operation(
     operation: &OperationGuard<'_>,
     target_id: &str,
 ) -> Result<SwitchOutcome, SwitchFailure> {
-    if state
-        .pending_switch_under_operation(operation)
-        .map_err(|_| switch_failure(SwitchFailureCode::RecoveryRequired))?
-        .is_some()
-    {
-        return Err(switch_failure(SwitchFailureCode::RecoveryRequired));
-    }
-
     // This cheap guard intentionally precedes configuration and provider work.
     runtime::ensure_no_external_codex(&[])
         .map_err(|_| switch_failure(SwitchFailureCode::CodexOpen))?;
     let codex_home = codex::codex_home()
         .map_err(|_| switch_failure(SwitchFailureCode::LocalVerificationFailed))?;
     check_effective_file_store(state, &codex_home).map_err(switch_failure)?;
+    settle_pending_switch_at(state, operation, &codex_home).map_err(|status| {
+        switch_failure(match status {
+            LiveAccountStatus::CredentialUnreadable | LiveAccountStatus::IdentityUnverified => {
+                SwitchFailureCode::CurrentCredentialUnreadable
+            }
+            _ => SwitchFailureCode::LocalVerificationFailed,
+        })
+    })?;
     let target = state
         .account_by_id_under_operation(operation, target_id)
         .map_err(|_| switch_failure(SwitchFailureCode::LocalVerificationFailed))?;
@@ -362,23 +429,17 @@ pub(crate) fn switch_under_operation(
         .prepare_switch_under_operation(operation, pending)
         .map_err(|_| switch_failure(SwitchFailureCode::LocalVerificationFailed))?;
 
-    // A process could start or a user could edit auth.json after validation.
-    // Both checks must pass before this is allowed to replace the live file.
-    runtime::ensure_no_external_codex(&[])
-        .map_err(|_| switch_failure(SwitchFailureCode::CodexOpen))?;
-    let observed = codex::read_optional_auth_document(&codex_home)
-        .map_err(|_| switch_failure(SwitchFailureCode::LocalVerificationFailed))?;
-    if observed
-        .as_ref()
-        .map(document_fingerprint)
-        .transpose()
-        .map_err(|_| switch_failure(SwitchFailureCode::LocalVerificationFailed))?
-        != previous_fingerprint
-    {
-        return Err(switch_failure(SwitchFailureCode::CredentialsChanged));
-    }
-    codex::write_auth_document(&codex_home, &validated_credential)
-        .map_err(|_| switch_failure(SwitchFailureCode::RecoveryRequired))?;
+    write_switch_target_with(
+        state,
+        operation,
+        &codex_home,
+        &validated_credential,
+        previous_fingerprint,
+        || {
+            runtime::ensure_no_external_codex(&[])
+                .map_err(|_| switch_failure(SwitchFailureCode::CodexOpen))
+        },
+    )?;
 
     match verify_written_target(
         state,
@@ -404,54 +465,40 @@ pub(crate) fn switch_under_operation(
     }
 }
 
-pub fn recover_pending_switch(state: &AppState) -> Result<(), String> {
-    let operation = state.acquire_operation()?;
-    let Some(pending) = state.pending_switch_under_operation(&operation)? else {
-        return Ok(());
-    };
-    runtime::ensure_no_external_codex(&[])?;
-    let codex_home = codex::codex_home()?;
-    check_effective_file_store(state, &codex_home).map_err(|_| {
-        "Unable to confirm file-backed Codex configuration for recovery".to_string()
-    })?;
-    let current = codex::read_optional_auth_document(&codex_home)?;
-
-    if let Some(current) = current {
-        let (kind, identity) = credential_identity(&current)?;
-        if kind == account_kind_for_identity(&pending.target_identity)
-            && identity == pending.target_identity
-        {
-            let target = state.account_by_id_under_operation(&operation, &pending.target_id)?;
-            let (_, target_identity) = stored_identity(&target)?;
-            return verify_written_target(
-                state,
-                &operation,
-                &codex_home,
-                &target,
-                &target_identity,
-                &target.credential,
-            )
-            .map(|_| ());
-        }
-        if pending
-            .previous_auth
+/// Persisted intent precedes the final process/file check and atomic write.
+/// Any failed attempt is reconciled immediately when the file is readable;
+/// an unreadable file or failed store commit leaves its recovery material.
+fn write_switch_target_with<F>(
+    state: &AppState,
+    operation: &OperationGuard<'_>,
+    codex_home: &std::path::Path,
+    credential: &Value,
+    previous_fingerprint: Option<String>,
+    ensure_exclusive: F,
+) -> Result<(), SwitchFailure>
+where
+    F: FnOnce() -> Result<(), SwitchFailure>,
+{
+    let result = (|| {
+        ensure_exclusive()?;
+        let observed = codex::read_optional_auth_document(codex_home)
+            .map_err(|_| switch_failure(SwitchFailureCode::CurrentCredentialUnreadable))?;
+        if observed
             .as_ref()
             .map(document_fingerprint)
-            .transpose()?
-            == Some(document_fingerprint(&current)?)
+            .transpose()
+            .map_err(|_| switch_failure(SwitchFailureCode::CurrentCredentialUnreadable))?
+            != previous_fingerprint
         {
-            state.clear_pending_switch_under_operation(&operation, pending.previous_active_id)?;
-            return Ok(());
+            return Err(switch_failure(SwitchFailureCode::CredentialsChanged));
         }
-    } else if pending.previous_auth.is_none() {
-        state.clear_pending_switch_under_operation(&operation, pending.previous_active_id)?;
-        return Ok(());
+        codex::write_auth_document(codex_home, credential)
+            .map_err(|_| switch_failure(SwitchFailureCode::LocalVerificationFailed))
+    })();
+    if result.is_err() {
+        let _ = settle_pending_switch_at(state, operation, codex_home);
     }
-
-    Err(
-        "GSwitch found credentials changed outside the pending switch and will not overwrite them"
-            .to_string(),
-    )
+    result
 }
 
 pub fn remove_saved_account(state: &AppState, id: &str) -> Result<(), String> {
@@ -485,7 +532,12 @@ fn ensure_ready_for_credential_operation(
     operation: &OperationGuard<'_>,
 ) -> Result<(), String> {
     if state.pending_switch_under_operation(operation)?.is_some() {
-        return Err("GSwitch must recover a previous switch before starting another".to_string());
+        let codex_home = codex::codex_home()?;
+        require_file_store(&codex_home)?;
+        settle_pending_switch_at(state, operation, &codex_home).map_err(|_| {
+            "GSwitch could not confirm the current Codex account; refresh its state before continuing"
+                .to_string()
+        })?;
     }
     Ok(())
 }
@@ -785,13 +837,6 @@ fn ensure_metadata_kind(metadata: &AccountMetadata, expected: &AccountKind) -> R
         Ok(())
     } else {
         Err("Codex verified a different account type".to_string())
-    }
-}
-
-fn account_kind_for_identity(identity: &AccountIdentity) -> AccountKind {
-    match identity {
-        AccountIdentity::ChatGpt { .. } => AccountKind::ChatGpt,
-        AccountIdentity::ApiKey { .. } => AccountKind::ApiKey,
     }
 }
 
@@ -1769,5 +1814,207 @@ mod tests {
             .is_some());
         drop(operation);
         let _ = fs::remove_dir_all(root);
+    }
+
+    fn prepare_interrupted_switch(
+        state: &AppState,
+        target: &StoredAccount,
+        previous: Option<Value>,
+    ) {
+        let operation = state.acquire_operation().expect("operation");
+        state
+            .prepare_switch_under_operation(
+                &operation,
+                PendingSwitch {
+                    target_id: target.id.clone(),
+                    target_identity: target.identity.clone().expect("identity"),
+                    previous_active_id: None,
+                    previous_auth: previous,
+                    stage: PendingSwitchStage::Prepared,
+                },
+            )
+            .expect("pending");
+    }
+
+    #[test]
+    fn final_process_failure_retires_unwritten_intent_and_preserves_auth() {
+        let (state, target, root) = state_with_chatgpt_target();
+        let home = root.join("codex");
+        let previous = credential("previous", "previous", "previous-token");
+        codex::write_auth_document(&home, &previous).expect("previous auth");
+        prepare_interrupted_switch(&state, &target, Some(previous.clone()));
+        let operation = state.acquire_operation().expect("operation");
+        let failure = write_switch_target_with(
+            &state,
+            &operation,
+            &home,
+            &target.credential,
+            Some(document_fingerprint(&previous).unwrap()),
+            || Err(switch_failure(SwitchFailureCode::CodexOpen)),
+        )
+        .expect_err("process started after preflight");
+        assert_eq!(failure.code, SwitchFailureCode::CodexOpen);
+        assert!(!state.has_pending_switch().unwrap());
+        assert_eq!(codex::read_auth_document(&home).unwrap(), previous);
+        drop(operation);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn final_file_check_preserves_external_sign_in_and_retires_unwritten_intent() {
+        let (state, target, root) = state_with_chatgpt_target();
+        let home = root.join("codex");
+        let previous = credential("previous", "previous", "previous-token");
+        let external = credential("external", "external", "external-token");
+        prepare_interrupted_switch(&state, &target, Some(previous.clone()));
+        codex::write_auth_document(&home, &external).unwrap();
+        let operation = state.acquire_operation().unwrap();
+        let error = write_switch_target_with(
+            &state,
+            &operation,
+            &home,
+            &target.credential,
+            Some(document_fingerprint(&previous).unwrap()),
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, SwitchFailureCode::CredentialsChanged);
+        assert!(!state.has_pending_switch().unwrap());
+        assert_eq!(codex::read_auth_document(&home).unwrap(), external);
+        drop(operation);
+        assert_eq!(
+            live_account_at(&state, &home, CredentialStoreMode::File)
+                .unwrap()
+                .status,
+            LiveAccountStatus::UnknownAccount
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn interrupted_switch_settles_to_the_actual_target_without_rewriting_auth() {
+        let (state, target, root) = state_with_chatgpt_target();
+        let home = root.join("codex");
+        prepare_interrupted_switch(&state, &target, None);
+        codex::write_auth_document(&home, &target.credential).unwrap();
+        let before = fs::read(home.join("auth.json")).unwrap();
+        let view = live_account_at(&state, &home, CredentialStoreMode::File).unwrap();
+        assert_eq!(view.status, LiveAccountStatus::Ready);
+        assert_eq!(view.account.unwrap().id, target.id);
+        assert!(!state.has_pending_switch().unwrap());
+        assert!(state.list().unwrap()[0].active);
+        assert_eq!(fs::read(home.join("auth.json")).unwrap(), before);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn interrupted_switch_keeps_a_newer_saved_login_pending_application() {
+        let (state, target, root) = state_with_chatgpt_target();
+        let home = root.join("codex");
+        prepare_interrupted_switch(&state, &target, None);
+        codex::write_auth_document(&home, &target.credential).unwrap();
+        let newer = credential("user", "workspace", "newer-sign-in");
+        {
+            let operation = state.acquire_operation().unwrap();
+            state
+                .update_refreshed_credential_under_operation(&operation, &target.id, newer.clone())
+                .unwrap();
+        }
+        let view = live_account_at(&state, &home, CredentialStoreMode::File).unwrap();
+        assert!(view.account.unwrap().needs_apply);
+        assert_eq!(state.account_by_id(&target.id).unwrap().credential, newer);
+        assert_eq!(codex::read_auth_document(&home).unwrap(), target.credential);
+        assert!(!state.has_pending_switch().unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn interrupted_switch_preserves_an_external_sign_out() {
+        let (state, target, root) = state_with_chatgpt_target();
+        let home = root.join("absent-codex");
+        prepare_interrupted_switch(&state, &target, Some(target.credential.clone()));
+        let view = live_account_at(&state, &home, CredentialStoreMode::File).unwrap();
+        assert_eq!(view.status, LiveAccountStatus::NotSignedIn);
+        assert!(!home.join("auth.json").exists());
+        assert!(!state.has_pending_switch().unwrap());
+        assert!(!state.list().unwrap()[0].active);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unreadable_or_unidentified_auth_keeps_pending_material_and_reports_the_reason() {
+        for (contents, expected) in [
+            ("invalid json", LiveAccountStatus::CredentialUnreadable),
+            ("{\"unknown\":true}", LiveAccountStatus::IdentityUnverified),
+        ] {
+            let (state, target, root) = state_with_chatgpt_target();
+            let home = root.join("codex");
+            fs::create_dir_all(&home).unwrap();
+            fs::write(home.join("auth.json"), contents).unwrap();
+            prepare_interrupted_switch(&state, &target, None);
+            let view = live_account_at(&state, &home, CredentialStoreMode::File).unwrap();
+            assert_eq!(view.status, expected);
+            assert!(view.account.is_none());
+            assert!(state.has_pending_switch().unwrap());
+            assert_eq!(
+                fs::read_to_string(home.join("auth.json")).unwrap(),
+                contents
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_reconciliation_commit_retains_intent_and_can_retry() {
+        let (state, target, root) = state_with_chatgpt_target();
+        let home = root.join("codex");
+        prepare_interrupted_switch(&state, &target, None);
+        codex::write_auth_document(&home, &target.credential).unwrap();
+        let store = root.join("accounts.json");
+        let original = fs::read(&store).unwrap();
+        fs::remove_file(&store).unwrap();
+        fs::create_dir(&store).unwrap();
+        assert_eq!(
+            live_account_at(&state, &home, CredentialStoreMode::File)
+                .unwrap()
+                .status,
+            LiveAccountStatus::StateUnavailable
+        );
+        assert!(state.has_pending_switch().unwrap());
+        assert_eq!(codex::read_auth_document(&home).unwrap(), target.credential);
+        fs::remove_dir(&store).unwrap();
+        fs::write(&store, original).unwrap();
+        assert_eq!(
+            live_account_at(&state, &home, CredentialStoreMode::File)
+                .unwrap()
+                .status,
+            LiveAccountStatus::Ready
+        );
+        assert!(!state.has_pending_switch().unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn snapshot_does_not_settle_a_switch_that_still_holds_its_operation_lock() {
+        let (state, target, root) = state_with_chatgpt_target();
+        let home = root.join("codex");
+        prepare_interrupted_switch(&state, &target, None);
+        codex::write_auth_document(&home, &target.credential).unwrap();
+        let operation = state.acquire_operation().unwrap();
+        assert_eq!(
+            live_account_at(&state, &home, CredentialStoreMode::File)
+                .unwrap()
+                .status,
+            LiveAccountStatus::StateUnavailable
+        );
+        assert!(state.has_pending_switch().unwrap());
+        drop(operation);
+        assert_eq!(
+            live_account_at(&state, &home, CredentialStoreMode::File)
+                .unwrap()
+                .status,
+            LiveAccountStatus::Ready
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 }

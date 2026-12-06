@@ -51,17 +51,27 @@ fn app_snapshot(state: &AppState) -> Result<AppSnapshot, String> {
             storage,
             accounts: Vec::new(),
             pending_reset: None,
+            pending_credentials: 0,
             runtime: None,
             live: None,
         });
     }
 
+    let live = switching::live_account(state)?;
+    let mut accounts = state.list()?;
+    for account in &mut accounts {
+        account.active = live
+            .account
+            .as_ref()
+            .is_some_and(|current| current.id == account.id);
+    }
     Ok(AppSnapshot {
         storage,
-        accounts: state.list()?,
+        accounts,
         pending_reset: state.pending_reset_view()?,
-        runtime: Some(codex::runtime_info()?),
-        live: Some(switching::live_account(state)?),
+        pending_credentials: state.pending_credential_count()?,
+        runtime: codex::runtime_info().ok(),
+        live: Some(live),
     })
 }
 
@@ -290,12 +300,6 @@ pub async fn switch_account(
     .map_err(|_| SwitchFailure {
         code: SwitchFailureCode::VerificationFailed,
     })?
-}
-
-#[tauri::command]
-pub async fn recover_pending_switch(state: State<'_, AppState>) -> Result<(), String> {
-    let state = state.inner().clone();
-    run_blocking(move || switching::recover_pending_switch(&state)).await
 }
 
 #[tauri::command]

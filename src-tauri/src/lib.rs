@@ -65,7 +65,6 @@ pub fn run() {
             commands::save_current_account,
             commands::enable_account_switching,
             commands::switch_account,
-            commands::recover_pending_switch,
             commands::remove_saved_account,
             commands::get_account_quota,
             commands::refresh_account_quota,
