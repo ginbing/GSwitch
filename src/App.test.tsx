@@ -3145,4 +3145,81 @@ describe("GSwitch account workspace", () => {
     await userEvent.click(within(addDialog).getByRole("button", { name: "Close Add a Codex account" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(/Wake finished, but GSwitch could not refresh local account state/i);
   });
+
+  it.each(["card", "toolbar"] as const)("clears a failed Wake quota follow-up after a successful %s refresh", async (action) => {
+    mocks.listAccounts.mockResolvedValue([chatAccount]);
+    mocks.accountQuota.mockResolvedValue(currentQuota(50));
+    mocks.refreshAccountQuota.mockRejectedValueOnce({ code: "network" }).mockResolvedValue(currentQuota(75, Date.now() + 1000));
+    mocks.wakeOperation.mockResolvedValue({ id: "wake-all", status: "completed", results: [
+      { account_id: chatAccount.id, label: chatAccount.label, result: "reply_received", request_state: "sent" },
+    ] });
+    render(<App />);
+    const card = (await screen.findByRole("heading", { name: "person@example.com" })).closest("article")!;
+    await userEvent.click(screen.getByRole("button", { name: "Wake all" }));
+    await waitFor(() => expect(card.querySelector(".card-wake-feedback")).toHaveTextContent("Quota update failed"));
+    await userEvent.click(action === "card"
+      ? within(card).getByRole("button", { name: "Refresh person@example.com" })
+      : screen.getByRole("button", { name: "Refresh" }));
+    await within(card).findByText("75%");
+    expect(mocks.refreshAccountQuota).toHaveBeenCalledTimes(2);
+    expect(card.querySelector(".card-wake-feedback")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Wake results" }));
+    const dialog = await screen.findByRole("dialog", { name: "Wake" });
+    expect(within(dialog).getByText("Quota updated")).toBeInTheDocument();
+    expect(within(dialog).queryByText("Quota update failed")).not.toBeInTheDocument();
+    expect(mocks.startWakeAll).toHaveBeenCalledOnce();
+  });
+
+  it.each(["Done", "Close Wake"])("keeps pending Wake results after %s and surfaces a later quota failure", async (closeLabel) => {
+    mocks.listAccounts.mockResolvedValue([chatAccount]);
+    mocks.accountQuota.mockResolvedValue(currentQuota(50));
+    let rejectQuota!: (error: unknown) => void;
+    mocks.refreshAccountQuota.mockImplementation(() => new Promise((_resolve, reject) => { rejectQuota = reject; }));
+    mocks.wakeOperation.mockResolvedValue({ id: "wake-all", status: "completed", results: [
+      { account_id: chatAccount.id, label: chatAccount.label, result: "reply_received", request_state: "sent" },
+    ] });
+    render(<App />);
+    const card = (await screen.findByRole("heading", { name: "person@example.com" })).closest("article")!;
+    await userEvent.click(screen.getByRole("button", { name: "Wake all" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Wake results" }));
+    const dialog = await screen.findByRole("dialog", { name: "Wake" });
+    expect(within(dialog).getByText("Quota update pending")).toBeInTheDocument();
+    await userEvent.click(within(dialog).getByRole("button", { name: closeLabel }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Wake results" })).toBeInTheDocument();
+    await act(async () => { rejectQuota({ code: "network" }); });
+    expect(card.querySelector(".card-wake-feedback")).toHaveTextContent("Quota update failed");
+    await userEvent.click(screen.getByRole("button", { name: "Wake results" }));
+    const reopened = await screen.findByRole("dialog", { name: "Wake" });
+    expect(within(reopened).getByText("Quota update failed", { exact: true })).toBeInTheDocument();
+    expect(mocks.startWakeAll).toHaveBeenCalledOnce();
+  });
+
+  it.each(["en-US", "zh-CN"])("keeps a failed state check visible after credentials were saved (%s)", async (language) => {
+    Object.defineProperty(window.navigator, "language", { configurable: true, value: language });
+    const chinese = language === "zh-CN";
+    let pending = 1;
+    let failSnapshot = false;
+    mocks.accountQuota.mockResolvedValue(currentQuota(50));
+    mocks.appSnapshot.mockImplementation(async () => {
+      if (failSnapshot) throw new Error("local state unavailable");
+      return { storage: { status: "ready" }, accounts: [chatAccount], pending_credentials: pending,
+        live: { status: "not_signed_in", credential_store: "file" } };
+    });
+    mocks.recoverPendingCredentials.mockImplementation(async () => { pending = 0; failSnapshot = true; return 1; });
+    render(<App />);
+    await userEvent.click(await screen.findByRole("button", { name: chinese ? "完成保存" : "Finish saving" }));
+    const dialog = await screen.findByRole("dialog");
+    await userEvent.click(within(dialog).getByRole("button", { name: chinese ? "完成保存" : "Finish saving" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(screen.getByRole("alert")).toHaveTextContent(chinese
+      ? "已保存 1 份登录凭据，但未能刷新账户状态。请点击“刷新”重新检查，无需再次保存。"
+      : "Saved credentials (1), but GSwitch could not refresh account state. Choose Refresh to check; you don't need to save again.");
+    expect(screen.queryByText(chinese ? "已恢复并保存 1 份登录凭据。" : "Saved recovered credentials (1).")).not.toBeInTheDocument();
+    failSnapshot = false;
+    await userEvent.click(screen.getByRole("button", { name: chinese ? "刷新" : "Refresh" }));
+    await waitFor(() => expect(screen.queryByRole("heading", { name: chinese ? "有未完成保存的登录凭据" : "Unfinished sign-in save" })).not.toBeInTheDocument());
+    expect(mocks.recoverPendingCredentials).toHaveBeenCalledOnce();
+  });
+
 });

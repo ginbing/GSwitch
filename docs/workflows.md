@@ -473,9 +473,12 @@ results. Each eligible row in `WakeDialog` shows the Wake reply status separatel
 its post-Wake quota refresh status (`Quota updated`, `Quota update pending`, or
 `Quota update failed`). When an account had a Wake failure or post-Wake quota refresh
 failure, its card shows a compact status strip with **Details**, and the
-section header exposes **Wake results** until the next Wake starts; when every
-account replied cleanly with no quota failure, closing `WakeDialog` clears the
-completed results. There is no result history dashboard.
+section header exposes **Wake results** until the next Wake starts. A later
+accepted fresh quota reading resolves that account's failed follow-up; an old
+cache or superseded response cannot resolve it. Closing `WakeDialog` preserves
+pending follow-ups and their eventual failures. Only when every account replied
+and its quota update succeeded does closing the dialog clear completed results.
+There is no result history dashboard.
 One account's failure does not stop the remaining queue.
 
 ## Recovery
@@ -508,7 +511,10 @@ rederives identity, checks the saved generation before replacing an existing
 credential, and refuses a stale or ambiguous entry. For an account not yet
 saved, it creates one local recovered profile without a provider request. A
 successful store commit precedes removal of the pending file; the command
-returns only the number recovered. When only permanently unapplicable entries
+returns only the number recovered. The UI keeps the save result separate from
+its subsequent account-state check. If saving succeeds but that check fails,
+the error says credentials were saved and directs the user to Refresh rather
+than retrying recovery. When only permanently unapplicable entries
 remain (for example, superseded by a newer sign-in or belonging to a removed
 account), the dialog offers an explicit two-click discard that retires only
 those obsolete entries and never deletes a recoverable copy.

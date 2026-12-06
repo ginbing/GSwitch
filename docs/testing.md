@@ -254,6 +254,12 @@ as applicable:
   "updated" age;
 - full-state Refresh, card refresh, failed switches, and idle window focus
   synchronizing `appSnapshot` alongside quota projections;
+- a failed post-Wake quota read resolving after a later successful card or
+  toolbar refresh without another Wake, pending results surviving both Done
+  and the close button, and superseded/cache readings never resolving failures;
+- a successful credential recovery followed by an unavailable state read
+  retaining an actionable error in English and Chinese, with Refresh clearing
+  the old recovery notice without replaying recovery;
 - Wake's fixed minimal Responses payload, complete assistant reply confirmation,
   active-token reread, available-quota and no-five-hour-window request paths,
   externally owned no-refresh path, inactive authentication-only refresh,

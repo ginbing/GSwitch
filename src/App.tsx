@@ -253,9 +253,11 @@ export default function App() {
   const initialSnapshotLoaded = useRef(false);
   const locale = useMemo(() => resolveLocale(languagePreference), [languagePreference]);
   const t = useMemo(() => createTranslator(locale.language), [locale.language]);
+  const wakeQuotaRefreshed = useRef<((id: string) => void) | undefined>(undefined);
 
   const { quotas, failures: quotaFailures, now: clock, progress: refreshProgress, refresh: requestQuotaRefresh, refreshAll: refreshAllQuotas, refreshAfterChange: refreshChangedQuota, refreshAfterWake, invalidate: invalidateQuota, applyReset: applyResetQuota, syncAccounts: syncQuotaAccounts } = useAccountQuota({
     accounts, activeId: live?.account?.id, enabled: !loading && storage?.status === "ready",
+    onFreshQuota: (id) => wakeQuotaRefreshed.current?.(id),
   });
 
   useEffect(() => {
@@ -354,6 +356,7 @@ export default function App() {
     onShow: visible => setDialog(visible ? "wake" : null),
   });
   const { wake, startWake } = wakeFlow;
+  useLayoutEffect(() => { wakeQuotaRefreshed.current = wakeFlow.quotaRefreshed; }, [wakeFlow.quotaRefreshed]);
   const startSelectedWake = () => wakeFlow.startSelectedWake(accounts.filter(account => account.kind === "chat_gpt" && selectedAccountIds.includes(account.id)).map(account => account.id));
   const busy = taskBusy ?? intake.busy ?? wakeFlow.busy;
 
@@ -660,13 +663,22 @@ export default function App() {
   };
 
   const recoverSavedCredentials = async () => {
-    const result = await runTask("recover-credentials", api.recoverPendingCredentials);
-    if (result !== undefined) {
+    clearDialogError("recover-credentials");
+    setBusy("recover-credentials");
+    try {
+      const count = await api.recoverPendingCredentials();
+      const synced = await loadSnapshot();
       setDiscardCredentialsConfirmation(false);
       setDialog(null);
-      setNotice({ kind: "success", text: t("notice.credentialsRecovered", { count: formatNumber(result, locale.formatLocale) }) });
-    } else {
+      setNotice({
+        kind: synced ? "success" : "error",
+        text: t(synced ? "notice.credentialsRecovered" : "error.credentialsSavedStateUnavailable", { count: formatNumber(count, locale.formatLocale) }),
+      });
+    } catch (error) {
       await loadSnapshot();
+      setNotice({ kind: "error", text: friendlyError(t, error), target: "recover-credentials" });
+    } finally {
+      setBusy(null);
     }
   };
 

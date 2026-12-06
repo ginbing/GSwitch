@@ -210,6 +210,11 @@ export function useWake(input: Input) {
     catch (error) { inputs.current.notify({ kind: "error", text: friendlyError(inputs.current.t, error), target }); }
     finally { setCancelling(false); }
   };
+  // Only an accepted fresh reading can resolve a failed quota follow-up.
+  // Cached, discarded, and still-pending reads leave the outcome unchanged.
+  const quotaRefreshed = useCallback((id: string) => {
+    setQuotaStates((current) => current[id] === "failed" ? { ...current, [id]: "updated" } : current);
+  }, []);
   const close = (clearCompleted = false) => {
     setDialog(null);
     if (clearCompleted && wake?.status !== "running") {
@@ -218,7 +223,7 @@ export function useWake(input: Input) {
       setQuotaStates({});
     }
   };
-  return { wake, wakeStatusUnavailable, quotaStates, stateSyncFailed, startingAccount, busy: starting && !startingAccount ? "wake-all" : cancelling ? "cancel-wake" : null, startWake, startSelectedWake, cancel, close };
+  return { wake, wakeStatusUnavailable, quotaStates, stateSyncFailed, startingAccount, busy: starting && !startingAccount ? "wake-all" : cancelling ? "cancel-wake" : null, startWake, startSelectedWake, cancel, close, quotaRefreshed };
 }
 
 export function WakeDialog({ flow, accounts, busy, startOAuth, quotaStatus, error, t }: {
@@ -235,7 +240,7 @@ export function WakeDialog({ flow, accounts, busy, startOAuth, quotaStatus, erro
   const cleanCompletion =
     wake.status === "completed" &&
     !flow.stateSyncFailed &&
-    wake.results.every((result) => result.result === "reply_received" && flow.quotaStates[result.account_id] !== "failed");
+    wake.results.every((result) => result.result === "reply_received" && flow.quotaStates[result.account_id] === "updated");
   const handleClose = () => flow.close(cleanCompletion);
   return (
         <Modal error={error ?? (flow.stateSyncFailed ? t("error.wakeState") : undefined)} onClose={handleClose} t={t} title={t("wake.title")}>

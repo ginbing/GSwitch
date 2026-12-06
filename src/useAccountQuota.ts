@@ -7,7 +7,7 @@ import type { AccountView, QuotaRefreshFailureCode, QuotaView } from "./types";
 interface Membership { revision: number; epoch: number; accepted: number }
 interface Request { promise: Promise<QuotaView | undefined>; manual: boolean; started: boolean; epoch: number; accepted: number }
 interface View { quotas: Readonly<Record<string, QuotaView>>; failures: Readonly<Record<string, QuotaRefreshFailureCode>> }
-type Input = { accounts: AccountView[]; activeId?: string; enabled: boolean };
+type Input = { accounts: AccountView[]; activeId?: string; enabled: boolean; onFreshQuota?: (id: string) => void };
 type Incoming = { id: string; epoch: number } & (
   | { kind: "cache" | "reset"; quota: QuotaView }
   | { kind: "refresh"; quota: QuotaView; request: Request }
@@ -23,7 +23,7 @@ function failureCode(error: unknown): QuotaRefreshFailureCode {
 }
 const cancelled = () => ({ code: "unavailable" });
 
-export function useAccountQuota({ accounts, activeId, enabled }: Input) {
+export function useAccountQuota({ accounts, activeId, enabled, onFreshQuota }: Input) {
   const [view, setView] = useState<View>({ quotas: {}, failures: {} });
   const held = useRef(view);
   const [now, setNow] = useState(() => Date.now());
@@ -33,11 +33,11 @@ export function useAccountQuota({ accounts, activeId, enabled }: Input) {
   const requests = useRef(new Map<string, Request>());
   const lanes = useRef(new RefreshLanes({ background: 1, manual: 3, signIn: 1 }));
   const lastAttempt = useRef(new Map<string, number>());
-  const inputs = useRef({ accounts, activeId, enabled });
+  const inputs = useRef({ accounts, activeId, enabled, onFreshQuota });
   const mounted = useRef(true);
   const epoch = useRef(0);
   const batch = useRef(false);
-  useLayoutEffect(() => { inputs.current = { accounts, activeId, enabled }; }, [accounts, activeId, enabled]);
+  useLayoutEffect(() => { inputs.current = { accounts, activeId, enabled, onFreshQuota }; }, [accounts, activeId, enabled, onFreshQuota]);
 
   useEffect(() => {
     mounted.current = true;
@@ -73,6 +73,9 @@ export function useAccountQuota({ accounts, activeId, enabled }: Input) {
     }
     const next = { quotas: { ...current.quotas, [incoming.id]: incoming.quota }, failures };
     held.current = next; setView(next);
+    if (incoming.kind !== "cache" && incoming.quota.status === "fresh" && incoming.quota.snapshot) {
+      inputs.current.onFreshQuota?.(incoming.id);
+    }
     return true;
   }, []);
 
@@ -87,7 +90,7 @@ export function useAccountQuota({ accounts, activeId, enabled }: Input) {
   // A new revision (a changed credential or saved reset-credit list) supersedes
   // earlier requests and errors. The account's last reading stays current.
   const syncAccounts = useCallback((nextAccounts: AccountView[], nextActiveId: string | undefined, nextEnabled: boolean) => {
-    inputs.current = { accounts: nextAccounts, activeId: nextActiveId, enabled: nextEnabled };
+    inputs.current = { ...inputs.current, accounts: nextAccounts, activeId: nextActiveId, enabled: nextEnabled };
     const retained = new Set(nextAccounts.filter(account => account.kind === "chat_gpt").map(account => account.id));
     const changed = new Set<string>();
     for (const id of members.current.keys()) {
