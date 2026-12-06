@@ -211,6 +211,8 @@ pub struct AppSnapshot {
     pub pending_reset: Option<PendingResetView>,
     #[serde(default)]
     pub pending_credentials: u32,
+    #[serde(default)]
+    pub pending_credentials_discardable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<RuntimeInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -637,6 +639,7 @@ mod tests {
             },
             accounts: Vec::new(),
             pending_credentials: 2,
+            pending_credentials_discardable: true,
             pending_reset: Some(PendingResetView {
                 account_id: "account-1".into(),
                 discardable: false,
@@ -649,6 +652,7 @@ mod tests {
         assert!(serialized
             .contains("\"pending_reset\":{\"account_id\":\"account-1\",\"discardable\":false}"));
         assert!(serialized.contains("\"pending_credentials\":2"));
+        assert!(serialized.contains("\"pending_credentials_discardable\":true"));
         assert!(!serialized.contains("credential\":"));
         assert!(!serialized.contains("credit_id"));
         assert!(!serialized.contains("idempotency_key"));

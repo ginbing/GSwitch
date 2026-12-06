@@ -46,6 +46,7 @@ export interface AppSnapshot {
   accounts: AccountView[];
   pending_reset?: PendingResetView;
   pending_credentials?: number;
+  pending_credentials_discardable?: boolean;
   runtime?: RuntimeInfo;
   live?: LiveAccountView;
 }

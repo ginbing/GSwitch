@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     path::PathBuf,
     sync::{
@@ -38,6 +38,7 @@ pub struct AppState {
     store_recovery_reason: Arc<Mutex<Option<StorageRecoveryReason>>>,
     operation_lock: Arc<Mutex<()>>,
     oauth_logins: Arc<Mutex<HashMap<String, OAuthLoginControl>>>,
+    discardable_pending_refs: Arc<Mutex<HashSet<String>>>,
     wake_operations: Arc<Mutex<HashMap<String, WakeControl>>>,
 }
 
@@ -141,6 +142,7 @@ impl AppState {
             store_recovery_reason: Arc::new(Mutex::new(store_recovery_reason)),
             operation_lock: Arc::new(Mutex::new(())),
             oauth_logins: Arc::new(Mutex::new(HashMap::new())),
+            discardable_pending_refs: Arc::new(Mutex::new(HashSet::new())),
             wake_operations: Arc::new(Mutex::new(HashMap::new())),
         };
         if let Ok(root) = state.isolated_profile_root() {
@@ -451,11 +453,110 @@ impl AppState {
         Ok(store.pending_switch.is_some())
     }
 
-    pub fn pending_credential_count(&self) -> Result<u32, String> {
-        storage::pending_credentials::<PendingCredential>(&self.pending_dir)?
+    fn active_oauth_recovery_refs(&self) -> Result<HashSet<String>, String> {
+        let sessions = self
+            .oauth_logins
+            .lock()
+            .map_err(|_| "OAuth state lock is unavailable".to_string())?;
+        Ok(sessions
+            .values()
+            .filter(|session| {
+                matches!(
+                    session.status,
+                    OAuthLoginStatus::Pending | OAuthLoginStatus::Finishing
+                )
+            })
+            .filter_map(|session| session.recovery_ref.clone())
+            .collect())
+    }
+
+    fn clear_oauth_recovery_ref(&self, reference: &str) {
+        if let Ok(mut sessions) = self.oauth_logins.lock() {
+            for session in sessions.values_mut() {
+                if session.recovery_ref.as_deref() == Some(reference) {
+                    session.recovery_ref = None;
+                }
+            }
+        }
+        if let Ok(mut rejected) = self.discardable_pending_refs.lock() {
+            rejected.remove(reference);
+        }
+    }
+
+    fn is_pending_credential_unapplicable(
+        store: &AccountStore,
+        secret: &PendingCredential,
+        rejected_refs: &HashSet<String>,
+        reference: &str,
+    ) -> bool {
+        if rejected_refs.contains(reference) {
+            return true;
+        }
+        if let Some(context) = &secret.oauth {
+            return crate::intake::oauth_recovery_is_unapplicable(
+                store,
+                &secret.credential,
+                context,
+            );
+        }
+        let Ok(kind) = document_kind(&secret.credential) else {
+            return true;
+        };
+        let Ok(identity) = derive_identity(&kind, &secret.credential) else {
+            return true;
+        };
+        if secret
+            .expected_identity
+            .as_ref()
+            .is_some_and(|expected| expected != &identity)
+        {
+            return true;
+        }
+        if secret.expected_account_id.is_some() != secret.expected_generation.is_some() {
+            return true;
+        }
+        let existing = store.accounts.iter().position(|account| {
+            account.kind == kind && account.identity.as_ref() == Some(&identity)
+        });
+        match (existing, secret.expected_account_id.as_deref()) {
+            (Some(index), Some(expected_id)) => {
+                let account = &store.accounts[index];
+                account.id != expected_id
+                    || (account.credential != secret.credential
+                        && Some(account.credential_generation) != secret.expected_generation)
+            }
+            (Some(index), None) => store.accounts[index].credential != secret.credential,
+            (None, Some(_)) => true,
+            (None, None) => false,
+        }
+    }
+
+    pub fn pending_credentials_view(&self) -> Result<(u32, bool), String> {
+        let active_refs = self.active_oauth_recovery_refs()?;
+        let pending: Vec<(String, PendingCredential)> =
+            storage::pending_credentials::<PendingCredential>(&self.pending_dir)?
+                .into_iter()
+                .filter(|(reference, _)| !active_refs.contains(reference))
+                .collect();
+        let count: u32 = pending
             .len()
             .try_into()
-            .map_err(|_| "Pending credential count overflow".to_string())
+            .map_err(|_| "Pending credential count overflow".to_string())?;
+        if count == 0 {
+            return Ok((0, false));
+        }
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| "Account store lock is unavailable".to_string())?;
+        let rejected = self
+            .discardable_pending_refs
+            .lock()
+            .map_err(|_| "Pending credential state lock is unavailable".to_string())?;
+        let discardable = pending.iter().all(|(reference, secret)| {
+            Self::is_pending_credential_unapplicable(&store, secret, &rejected, reference)
+        });
+        Ok((count, discardable))
     }
 
     /// Exposes which saved account has a reset needing recovery, and whether
@@ -1185,7 +1286,11 @@ impl AppState {
             .store
             .lock()
             .map_err(|_| "Account store lock is unavailable".to_string())?;
-        if store.active_account_id.as_deref() == Some(id) {
+        if store.active_account_id.as_deref() == Some(id)
+            || store.pending_switch.as_ref().is_some_and(|pending| {
+                pending.target_id == id || pending.previous_active_id.as_deref() == Some(id)
+            })
+        {
             return Err("The active Codex account cannot be removed".to_string());
         }
         let mut candidate = store.clone();
@@ -1246,14 +1351,31 @@ impl AppState {
     /// A changed account generation is never overwritten by an older queue
     /// entry; retirement follows a successful metadata commit.
     pub fn recover_pending_credentials(&self) -> Result<u32, String> {
+        let active_refs = self.active_oauth_recovery_refs()?;
         let pending = storage::pending_credentials::<PendingCredential>(&self.pending_dir)?;
         let mut recovered = 0u32;
         let mut first_error = None;
         for (reference, secret) in pending {
+            if active_refs.contains(&reference) {
+                continue;
+            }
             let result: Result<(), String> = (|| {
                 if let Some(context) = &secret.oauth {
-                    crate::intake::finish_oauth_recovery(self, &secret.credential, context)?;
-                    return storage::retire_pending_credential(&self.pending_dir, &reference);
+                    if let Err(error) =
+                        crate::intake::finish_oauth_recovery(self, &secret.credential, context)
+                    {
+                        if error.starts_with("OAuth identity mismatch")
+                            || error == "OAuth account authentication failed"
+                        {
+                            if let Ok(mut rejected) = self.discardable_pending_refs.lock() {
+                                rejected.insert(reference.clone());
+                            }
+                        }
+                        return Err(error);
+                    }
+                    storage::retire_pending_credential(&self.pending_dir, &reference)?;
+                    self.clear_oauth_recovery_ref(&reference);
+                    return Ok(());
                 }
                 let operation = self.acquire_operation()?;
                 let kind = document_kind(&secret.credential)?;
@@ -1336,6 +1458,7 @@ impl AppState {
                     }
                 }
                 storage::retire_pending_credential(&self.pending_dir, &reference)?;
+                self.clear_oauth_recovery_ref(&reference);
                 Ok(())
             })();
             match result {
@@ -1352,6 +1475,47 @@ impl AppState {
             Some(error) => Err(error),
             None => Ok(recovered),
         }
+    }
+
+    /// Retires only pending recovery files that can no longer be safely applied
+    /// to the current store (for example, superseded by a newer sign-in or
+    /// belonging to a removed account). Recoverable entries are left intact.
+    pub fn discard_pending_credentials(&self) -> Result<u32, String> {
+        let _operation = self.acquire_operation()?;
+        let active_refs = self.active_oauth_recovery_refs()?;
+        let pending = storage::pending_credentials::<PendingCredential>(&self.pending_dir)?;
+        let to_discard: Vec<String> = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| "Account store lock is unavailable".to_string())?;
+            let rejected = self
+                .discardable_pending_refs
+                .lock()
+                .map_err(|_| "Pending credential state lock is unavailable".to_string())?;
+            pending
+                .into_iter()
+                .filter(|(reference, secret)| {
+                    !active_refs.contains(reference)
+                        && Self::is_pending_credential_unapplicable(
+                            &store, secret, &rejected, reference,
+                        )
+                })
+                .map(|(reference, _)| reference)
+                .collect()
+        };
+        if to_discard.is_empty() {
+            return Err("No obsolete pending credentials can be discarded".to_string());
+        }
+        let mut discarded = 0u32;
+        for reference in to_discard {
+            storage::retire_pending_credential(&self.pending_dir, &reference)?;
+            self.clear_oauth_recovery_ref(&reference);
+            discarded = discarded
+                .checked_add(1)
+                .ok_or_else(|| "Pending credential discard count overflow".to_string())?;
+        }
+        Ok(discarded)
     }
 
     pub fn start_oauth_login(
@@ -2876,6 +3040,131 @@ mod tests {
             state.oauth_status("accepted").expect("status"),
             OAuthLoginStatus::Finishing
         ));
+        let _ = fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn active_oauth_staging_is_excluded_from_pending_view_and_recovery() {
+        let path = temp_path("oauth-staging-excluded");
+        let state = AppState::new(path.clone()).expect("state");
+        let cancelled = Arc::new(AtomicBool::new(false));
+        state
+            .start_oauth_login(
+                "in-flight".into(),
+                "https://auth.openai.com/example".into(),
+                cancelled,
+            )
+            .expect("start");
+        assert!(state.accept_oauth_completion("in-flight").expect("accept"));
+        state
+            .stage_oauth_recovery(
+                "in-flight",
+                &stable_credential("workspace", "oauth-token"),
+                crate::intake::OAuthRecovery::for_test_new(),
+            )
+            .expect("stage");
+
+        // While Finishing, the active OAuth staging file must not be counted or stolen.
+        assert_eq!(state.pending_credentials_view().expect("view"), (0, false));
+        assert_eq!(state.recover_pending_credentials().expect("skip"), 0);
+        assert_eq!(pending_entries(&state).len(), 1);
+        assert!(state.oauth_is_retryable("in-flight"));
+
+        // Once the session transitions to Failed, the staged entry becomes visible for recovery.
+        state
+            .set_oauth_status(
+                "in-flight".into(),
+                OAuthLoginStatus::Failed {
+                    code: crate::types::OAuthFailureCode::SaveFailed,
+                    retryable: true,
+                },
+            )
+            .expect("fail status");
+        assert_eq!(
+            state.pending_credentials_view().expect("failed view"),
+            (1, false)
+        );
+        let _ = fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn discard_pending_credentials_retires_only_unapplicable_entries() {
+        let path = temp_path("discard-unapplicable-pending");
+        let state = AppState::new(path.clone()).expect("state");
+        let first = save(
+            &state,
+            draft("workspace", stable_credential("workspace", "old")),
+        );
+        let operation = state.acquire_operation().expect("operation");
+        state
+            .record_pending_credential(
+                &operation,
+                &stable_credential("workspace", "superseded-token"),
+            )
+            .expect("record superseded");
+        state
+            .record_pending_credential(
+                &operation,
+                &stable_credential("fresh-workspace", "valid-new-token"),
+            )
+            .expect("record valid");
+        drop(operation);
+
+        // Advance first account's generation so the first pending copy is superseded.
+        save(
+            &state,
+            draft("workspace", stable_credential("workspace", "newer")),
+        );
+
+        // One entry is still recoverable, so discardable stays false until it is recovered.
+        assert_eq!(
+            state.pending_credentials_view().expect("mixed view"),
+            (2, false)
+        );
+        assert_eq!(
+            state
+                .discard_pending_credentials()
+                .expect("discard only stale"),
+            1
+        );
+        assert_eq!(
+            state.pending_credentials_view().expect("valid remains"),
+            (1, false)
+        );
+        assert_eq!(
+            state.recover_pending_credentials().expect("recover valid"),
+            1
+        );
+        assert_eq!(state.pending_credentials_view().expect("empty"), (0, false));
+        assert_eq!(
+            state
+                .account_by_id(&first.id)
+                .expect("first unchanged")
+                .credential["tokens"]["access_token"],
+            "newer"
+        );
+        assert_eq!(state.list().expect("two accounts").len(), 2);
+
+        // When only an unapplicable entry remains, pending_credentials_view marks it discardable.
+        let operation = state.acquire_operation().expect("operation");
+        state
+            .record_pending_credential(&operation, &stable_credential("workspace", "stale-again"))
+            .expect("record stale again");
+        drop(operation);
+        save(
+            &state,
+            draft("workspace", stable_credential("workspace", "newest")),
+        );
+        assert_eq!(
+            state.pending_credentials_view().expect("discardable"),
+            (1, true)
+        );
+        assert_eq!(state.discard_pending_credentials().expect("discard"), 1);
+        assert_eq!(
+            state.pending_credentials_view().expect("cleared"),
+            (0, false)
+        );
+        assert!(state.discard_pending_credentials().is_err());
         let _ = fs::remove_dir_all(path.parent().expect("parent"));
     }
 }

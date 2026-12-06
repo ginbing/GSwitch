@@ -44,6 +44,7 @@ const mocks = vi.hoisted(() => ({
   enableAccountSwitching: vi.fn(),
   switchAccount: vi.fn(),
   recoverPendingCredentials: vi.fn(),
+  discardPendingCredentials: vi.fn(),
   removeSavedAccount: vi.fn(),
   accountQuota: vi.fn(),
   refreshAccountQuota: vi.fn(),
@@ -202,6 +203,7 @@ function prepareDefaults() {
   mocks.enableAccountSwitching.mockResolvedValue(true);
   mocks.switchAccount.mockResolvedValue({ account: chatAccount });
   mocks.recoverPendingCredentials.mockResolvedValue(1);
+  mocks.discardPendingCredentials.mockResolvedValue(1);
   mocks.removeSavedAccount.mockResolvedValue(undefined);
   mocks.refreshAccountQuota.mockResolvedValue(staleQuota);
   mocks.redeemResetCredit.mockResolvedValue({
@@ -2979,8 +2981,168 @@ describe("GSwitch account workspace", () => {
     mocks.startWakeAll.mockResolvedValueOnce({ operation_id: "wake-all-2" });
     await userEvent.click(toolbarWake);
     expect(mocks.startWakeAll).toHaveBeenCalledTimes(2);
-    await waitFor(() =>
-      expect(within(problemCard).getByRole("button", { name: "Wake second@example.com" })).toBeDisabled(),
+    const secondWakeButton = within(problemCard).getByRole("button", { name: "Wake second@example.com" });
+    await waitFor(() => expect(secondWakeButton.querySelector(".spin")).not.toBeNull());
+    // While actively waking, card Refresh, Switch, and Wake (reopen progress) stay enabled.
+    expect(secondWakeButton).toBeEnabled();
+    expect(within(problemCard).getByRole("button", { name: "Refresh second@example.com" })).toBeEnabled();
+    expect(within(problemCard).getByRole("button", { name: "Switch to second@example.com" })).toBeEnabled();
+    await userEvent.click(secondWakeButton);
+    expect(await screen.findByRole("dialog", { name: "Wake" })).toBeInTheDocument();
+    expect(mocks.startWake).not.toHaveBeenCalled();
+  });
+
+  it("offers two-click discard only for permanently obsolete pending credentials", async () => {
+    let pendingCount = 1;
+    let discardable = true;
+    mocks.appSnapshot.mockImplementation(async () => ({
+      storage: { status: "ready" },
+      accounts: [chatAccount],
+      pending_credentials: pendingCount,
+      pending_credentials_discardable: discardable,
+      runtime: await mocks.runtimeInfo(),
+      live: await mocks.liveAccount(),
+    }));
+    mocks.accountQuota.mockResolvedValue(currentQuota(50));
+    mocks.discardPendingCredentials.mockImplementation(async () => {
+      pendingCount = 0;
+      discardable = false;
+      return 1;
+    });
+    render(<App />);
+
+    await userEvent.click(await screen.findByRole("button", { name: "Finish saving" }));
+    const dialog = await screen.findByRole("dialog", { name: "Unfinished sign-in save" });
+    const discard = within(dialog).getByRole("button", { name: "Discard this record" });
+    await userEvent.click(discard);
+    expect(mocks.discardPendingCredentials).not.toHaveBeenCalled();
+    expect(within(dialog).getByText(/can no longer be applied/i)).toBeInTheDocument();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Confirm discard" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Unfinished sign-in save" })).not.toBeInTheDocument());
+    expect(mocks.discardPendingCredentials).toHaveBeenCalledOnce();
+    expect(await screen.findByText("Discarded obsolete recovery records (1).")).toBeInTheDocument();
+  });
+
+  it("runs a fresh post-Wake quota read after an in-flight pre-Wake refresh, avoids pre-Wake error flashes, and skips needs_sign_in or cancelled rows", async () => {
+    const secondAccount = { ...chatAccount, id: "account-2", email: "second@example.com" };
+    const thirdAccount = { ...chatAccount, id: "account-3", email: "third@example.com" };
+    mocks.listAccounts.mockResolvedValue([chatAccount, secondAccount, thirdAccount]);
+    mocks.accountQuota.mockImplementation(async (id: string) => ({ ...currentQuota(50, Date.now() - 10_000), account_id: id }));
+
+    let resolveInflightPreWake: ((quota: QuotaView) => void) | undefined;
+    let resolvePostWakeRefresh: ((quota: QuotaView) => void) | undefined;
+    let account1Calls = 0;
+    mocks.refreshAccountQuota.mockImplementation(async (id: string) => {
+      if (id === "account-1") {
+        account1Calls += 1;
+        if (account1Calls === 1) {
+          throw { code: "network" };
+        }
+        if (account1Calls === 2) {
+          return await new Promise<QuotaView>((resolve) => { resolveInflightPreWake = resolve; });
+        }
+        return await new Promise<QuotaView>((resolve) => { resolvePostWakeRefresh = resolve; });
+      }
+      return { ...currentQuota(80, Date.now()), account_id: id };
+    });
+
+    mocks.wakeOperation.mockResolvedValue({
+      id: "wake-all",
+      status: "completed",
+      results: [
+        { account_id: "account-1", label: "Personal", result: "reply_received", request_state: "sent" },
+        { account_id: "account-2", label: "Second", result: "needs_sign_in", request_state: "sent", http_status: 401 },
+        { account_id: "account-3", label: "Third", result: "cancelled", request_state: "not_sent" },
+      ],
+    });
+
+    render(<App />);
+    await screen.findByRole("heading", { name: "3 saved accounts" });
+
+    // 1) Populate pre-Wake quotaFailures["account-1"] with a failed manual refresh.
+    const firstCard = screen.getByRole("heading", { name: "person@example.com" }).closest("article") as HTMLElement;
+    await userEvent.click(within(firstCard).getByRole("button", { name: "Refresh person@example.com" }));
+    await waitFor(() => expect(account1Calls).toBe(1));
+    await waitFor(() => expect(within(firstCard).getByRole("button", { name: "Refresh person@example.com" })).toBeEnabled());
+
+    // 2) Start an in-flight pre-Wake refresh and keep it pending while Wake runs and completes.
+    await userEvent.click(within(firstCard).getByRole("button", { name: "Refresh person@example.com" }));
+    await waitFor(() => expect(resolveInflightPreWake).toBeDefined());
+
+    await userEvent.click(screen.getByRole("button", { name: "Wake all" }));
+    await screen.findByRole("button", { name: "Wake results" });
+
+    // Pre-Wake quotaFailures["account-1"] must not flash an error strip while the post-Wake refresh is pending.
+    expect(firstCard.querySelector(".card-wake-feedback")).toBeNull();
+
+    // needs_sign_in and cancelled accounts must not receive redundant post-Wake quota refreshes.
+    expect(mocks.refreshAccountQuota).not.toHaveBeenCalledWith("account-2", expect.anything());
+    expect(mocks.refreshAccountQuota).not.toHaveBeenCalledWith("account-3", expect.anything());
+
+    await userEvent.click(screen.getByRole("button", { name: "Wake results" }));
+    const dialog = await screen.findByRole("dialog", { name: "Wake" });
+    expect(within(dialog).getByText("Quota update pending")).toBeInTheDocument();
+    expect(within(dialog).queryByText("Quota update failed")).not.toBeInTheDocument();
+
+    // 3) Finishing the pre-Wake refresh must trigger a fresh post-Wake read (call #3) rather than reusing call #2.
+    resolveInflightPreWake?.({ ...currentQuota(55, Date.now() - 5_000), account_id: "account-1" });
+    await waitFor(() => expect(resolvePostWakeRefresh).toBeDefined());
+    expect(account1Calls).toBe(3);
+    expect(within(dialog).getByText("Quota update pending")).toBeInTheDocument();
+
+    resolvePostWakeRefresh?.({ ...currentQuota(95, Date.now()), account_id: "account-1" });
+    await waitFor(() => expect(within(dialog).getByText("Quota updated")).toBeInTheDocument());
+  });
+
+  it("keeps background Wake errors out of unrelated dialogs and clears Add-account validation errors when navigating back", async () => {
+    mocks.listAccounts.mockResolvedValue([chatAccount]);
+    mocks.accountQuota.mockResolvedValue(currentQuota(60));
+    let failSnapshot = false;
+    mocks.appSnapshot.mockImplementation(async () => {
+      if (failSnapshot) throw new Error("snapshot unavailable");
+      return {
+        storage: { status: "ready" },
+        accounts: [chatAccount],
+        runtime: await mocks.runtimeInfo(),
+        live: await mocks.liveAccount(),
+      };
+    });
+    let resolvePoll: ((value: unknown) => void) | undefined;
+    mocks.wakeOperation.mockImplementationOnce(
+      () => new Promise((resolve) => { resolvePoll = resolve; }),
     );
+
+    render(<App />);
+    await screen.findByRole("heading", { name: "person@example.com" });
+
+    await userEvent.click(screen.getByRole("button", { name: "Wake all" }));
+    await userEvent.click(screen.getByRole("button", { name: "Add account" }));
+    const addDialog = await screen.findByRole("dialog", { name: "Add a Codex account" });
+
+    // Trigger an Add-account form error, verify it shows inside Add dialog and clears on Back.
+    await userEvent.click(within(addDialog).getByText("Other methods"));
+    await userEvent.click(within(addDialog).getByRole("button", { name: /Paste auth JSON/i }));
+    fireEvent.submit(within(addDialog).getByLabelText("auth.json").closest("form") as HTMLFormElement);
+    expect(await within(addDialog).findByRole("alert")).toHaveTextContent("Paste a complete auth JSON document before adding it.");
+
+    await userEvent.click(within(addDialog).getByRole("button", { name: /All methods/i }));
+    expect(within(addDialog).queryByRole("alert")).not.toBeInTheDocument();
+
+    // Now let background Wake finish with a snapshot-sync error while Add dialog is still open.
+    failSnapshot = true;
+    await waitFor(() => expect(resolvePoll).toBeDefined());
+    resolvePoll?.({
+      id: "wake-all",
+      status: "completed",
+      results: [{ account_id: "account-1", label: "Personal", result: "reply_received", request_state: "sent" }],
+    });
+
+    // The unrelated Add dialog must NOT display Wake's background error.
+    await waitFor(() => expect(screen.getByRole("button", { name: "Wake results" })).toBeInTheDocument());
+    expect(within(addDialog).queryByRole("alert")).not.toBeInTheDocument();
+
+    // Closing the Add dialog leaves Wake's background error toast visible.
+    await userEvent.click(within(addDialog).getByRole("button", { name: "Close Add a Codex account" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Wake finished, but GSwitch could not refresh local account state/i);
   });
 });

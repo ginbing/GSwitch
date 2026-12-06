@@ -261,6 +261,7 @@ export function AccountCard({
   quota,
   active,
   busyAction,
+  waking = false,
   globalBusy,
   onSwitch,
   onWake,
@@ -286,10 +287,11 @@ export function AccountCard({
   quota?: QuotaView;
   active: boolean;
   busyAction?: AccountBusyAction;
+  waking?: boolean;
   globalBusy: boolean;
   onSwitch: () => void;
   onWake: () => void;
-  wakeFeedback?: { text: string; quota: string };
+  wakeFeedback?: { text: string; quota?: string };
   onWakeDetails?: () => void;
   onRefresh: () => void;
   onReset: () => void;
@@ -311,7 +313,7 @@ export function AccountCard({
   const isApiKey = account.kind === "api_key";
   const primaryName = accountPrimaryName(account);
   const secondaryName = accountSecondaryName(account, primaryName, t);
-  const controlsBusy = globalBusy || busyAction !== undefined;
+  const controlsBusy = globalBusy || busyAction === "refresh" || busyAction === "switch";
   const signInRequired = account.sign_in_required || reauthenticationAvailable;
 
   return (
@@ -406,7 +408,7 @@ export function AccountCard({
           </div>
           {wakeFeedback ? (
             <div className="card-wake-feedback" role="status">
-              <span>{wakeFeedback.text} · {wakeFeedback.quota}</span>
+              <span>{wakeFeedback.quota ? `${wakeFeedback.text} · ${wakeFeedback.quota}` : wakeFeedback.text}</span>
               {onWakeDetails ? (
                 <button className="text-button" onClick={onWakeDetails} type="button">
                   {t("wake.viewDetails")}
@@ -439,11 +441,11 @@ export function AccountCard({
             <button
               aria-label={t("account.wake", { name: primaryName })}
               className="button button-secondary"
-              disabled={globalBusy || (busyAction !== undefined && busyAction !== "refresh")}
+              disabled={globalBusy || busyAction === "wake" || busyAction === "switch"}
               onClick={onWake}
               type="button"
             >
-              {busyAction === "wake" ? <LoaderCircle className="spin" size={15} /> : <Zap size={15} />}
+              {waking || busyAction === "wake" ? <LoaderCircle className="spin" size={15} /> : <Zap size={15} />}
               {t("common.wake")}
             </button>
           ) : null}

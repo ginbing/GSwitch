@@ -52,6 +52,7 @@ fn app_snapshot(state: &AppState) -> Result<AppSnapshot, String> {
             accounts: Vec::new(),
             pending_reset: None,
             pending_credentials: 0,
+            pending_credentials_discardable: false,
             runtime: None,
             live: None,
         });
@@ -65,11 +66,14 @@ fn app_snapshot(state: &AppState) -> Result<AppSnapshot, String> {
             .as_ref()
             .is_some_and(|current| current.id == account.id);
     }
+    let (pending_credentials, pending_credentials_discardable) =
+        state.pending_credentials_view()?;
     Ok(AppSnapshot {
         storage,
         accounts,
         pending_reset: state.pending_reset_view()?,
-        pending_credentials: state.pending_credential_count()?,
+        pending_credentials,
+        pending_credentials_discardable,
         runtime: codex::runtime_info().ok(),
         live: Some(live),
     })
@@ -93,6 +97,12 @@ pub async fn reset_damaged_account_store(state: State<'_, AppState>) -> Result<(
 pub async fn recover_pending_credentials(state: State<'_, AppState>) -> Result<u32, String> {
     let state = state.inner().clone();
     run_blocking(move || state.recover_pending_credentials()).await
+}
+
+#[tauri::command]
+pub async fn discard_pending_credentials(state: State<'_, AppState>) -> Result<u32, String> {
+    let state = state.inner().clone();
+    run_blocking(move || state.discard_pending_credentials()).await
 }
 
 #[tauri::command]

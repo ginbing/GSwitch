@@ -229,12 +229,15 @@ separate user-initiated alternate-model request.
   fails, remove the isolated profile rather than keep its `auth.json` as a
   fallback.
 - An explicit pending-credential recovery reads the pending files only in
-  Rust. `AppSnapshot` exposes only the pending file count so the WebView can
-  offer recovery. Recovery derives the document identity again, accepts an existing account
+  Rust. `AppSnapshot` exposes only the count of non-active pending files and
+  whether all remaining entries are permanently unapplicable so the WebView can
+  offer recovery or explicit discard. Recovery derives the document identity again, accepts an existing account
   only at the recorded generation, and refuses to overwrite a newer secret.
   It commits the store before retiring the pending file, so interruption can
   be retried. A document that fails the intended identity check stays pending
-  but cannot be applied as another account. IPC receives only a count, never a
+  and cannot be applied as another account; explicit discard retires only
+  provably unapplicable entries and never removes a recoverable copy or an
+  actively finishing OAuth staging file. IPC receives only a count, never a
   credential or recovery reference.
 - An isolated profile is removed when its operation ends, once GSwitch has
   stopped the App Server's owned process group/job or its five-second cleanup

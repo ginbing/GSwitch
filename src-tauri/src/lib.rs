@@ -46,6 +46,7 @@ pub fn run() {
             commands::list_accounts,
             commands::reset_damaged_account_store,
             commands::recover_pending_credentials,
+            commands::discard_pending_credentials,
             commands::start_oauth_login,
             commands::get_oauth_login_status,
             commands::retry_oauth_login,

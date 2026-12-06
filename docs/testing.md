@@ -224,9 +224,11 @@ as applicable:
 - pre-write failure retiring unwritten `pending_switch` without touching
   `auth.json`, automatic read-only reconciliation of interrupted switches
   (preserving newer `needs_apply` logins, external sign-ins, and external
-  sign-outs), unreadable or unidentified `auth.json` retaining `pending_switch`
-  and surfacing specific notices, and pending-credential recovery through the
-  safety banner and inline-error modal;
+  sign-outs), non-file-store enablement and removal handling pending switches
+  without deadlocking, unreadable or unidentified `auth.json` retaining
+  `pending_switch` and surfacing specific notices, and pending-credential
+  recovery/discard (excluding active OAuth staging files) through the safety
+  banner and inline-error modal;
 - saved-account removal protecting the live identity, allowing removal of a
   non-current profile while Codex runs, leaving live `auth.json` untouched, and
   keeping lock and persistence failures actionable in the confirmation;

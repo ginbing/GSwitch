@@ -13,6 +13,8 @@ type AddMethod = "start" | "oauth" | "json" | "api-key" | "migration";
 interface Input {
   t: Translator;
   formatLocale: string;
+  dialogOpen: boolean;
+  clearDialogError: () => void;
   notify: (notice: Notice) => void;
   onChanged: () => Promise<void>;
   onStartingSignIn: (id: string) => void;
@@ -143,6 +145,8 @@ export function useAccountIntake(input: Input) {
   const setDialog = useCallback((dialog: "add" | null) => inputs.current.onShow(dialog === "add"), []);
   const runTask = useCallback(async <T,>(key: string, task: () => Promise<T>, reload = true): Promise<T | undefined> => {
     if (running.current) return;
+    const target = inputs.current.dialogOpen ? "add" : undefined;
+    if (target) inputs.current.clearDialogError();
     running.current = true;
     setBusy(key);
     try {
@@ -150,12 +154,16 @@ export function useAccountIntake(input: Input) {
       if (reload) await inputs.current.onChanged();
       return result;
     } catch (error) {
-      setNotice({ kind: "error", text: friendlyError(inputs.current.t, error) });
+      setNotice({ kind: "error", text: friendlyError(inputs.current.t, error), target });
     } finally { running.current = false; setBusy(null); }
   }, [setNotice]);
   const runVoidTask = useCallback(async (key: string, task: () => Promise<void>, reload = true) =>
     (await runTask(key, async () => { await task(); return true; }, reload)) === true, [runTask]);
-  const [addMethod, setAddMethod] = useState<AddMethod>("start");
+  const [addMethod, setAddMethodState] = useState<AddMethod>("start");
+  const setAddMethod = useCallback((method: AddMethod) => {
+    inputs.current.clearDialogError();
+    setAddMethodState(method);
+  }, []);
   const [migrationPreview, setMigrationPreview] = useState<MigrationPreview | null>(null);
   const [migrationRoot, setMigrationRoot] = useState<string | undefined>();
   const [migrationSelection, setMigrationSelection] = useState<string[]>([]);
@@ -196,7 +204,11 @@ export function useAccountIntake(input: Input) {
         await importPaths(selected);
       }
     } catch (error) {
-      setNotice({ kind: "error", text: friendlyError(t, error, t("error.filePicker")) });
+      setNotice({
+        kind: "error",
+        text: friendlyError(t, error, t("error.filePicker")),
+        target: inputs.current.dialogOpen ? "add" : undefined,
+      });
     }
   }, [importPaths, t]);
 
@@ -233,7 +245,11 @@ export function useAccountIntake(input: Input) {
         await scanMigration(selectedPath);
       }
     } catch (error) {
-      setNotice({ kind: "error", text: friendlyError(t, error, t("error.migrationFolder")) });
+      setNotice({
+        kind: "error",
+        text: friendlyError(t, error, t("error.migrationFolder")),
+        target: inputs.current.dialogOpen ? "add" : undefined,
+      });
     }
   }, [scanMigration, t]);
 
@@ -388,7 +404,7 @@ export function useAccountIntake(input: Input) {
       jsonRef.current.value = "";
     }
     if (!rawJson.trim()) {
-      setNotice({ kind: "error", text: t("notice.pasteAuth") });
+      setNotice({ kind: "error", text: t("notice.pasteAuth"), target: inputs.current.dialogOpen ? "add" : undefined });
       return;
     }
     const result = await runTask("import-json", () => api.importAuthJson(rawJson, label || undefined));
@@ -406,7 +422,7 @@ export function useAccountIntake(input: Input) {
       apiKeyRef.current.value = "";
     }
     if (!apiKey.trim()) {
-      setNotice({ kind: "error", text: t("notice.enterApiKey") });
+      setNotice({ kind: "error", text: t("notice.enterApiKey"), target: inputs.current.dialogOpen ? "add" : undefined });
       return;
     }
     const result = await runTask("import-key", () => api.importApiKey(apiKey, label || undefined));
@@ -420,7 +436,7 @@ export function useAccountIntake(input: Input) {
   const openBrowser = async () => {
     if (!oauth) return;
     try { await api.openOAuth(oauth.login_id); }
-    catch { setNotice({ kind: "error", text: t("oauth.openFailed") }); }
+    catch { setNotice({ kind: "error", text: t("oauth.openFailed"), target: inputs.current.dialogOpen ? "add" : undefined }); }
   };
   return { busy, addMethod, setAddMethod, migrationPreview, migrationRoot, migrationSelection, setMigrationSelection, migrationScanned, oauth, oauthTarget, oauthStatusUnavailable, label, setLabel, jsonRef, apiKeyRef,
     startOAuth, openAddDialog, closeAddDialog, chooseImportFile, chooseMigrationFolder, scanMigration, confirmMigration, cancelOAuth, retryOAuthSave, submitJson, submitApiKey, openBrowser };

@@ -47,7 +47,7 @@ import type {
   SwitchFailureCode,
 } from "./types";
 import { AccountIntakeDialog, FirstRun, useAccountIntake } from "./AccountIntake";
-import { WakeDialog, useWake, wakeResultLabel } from "./Wake";
+import { WakeDialog, needsWakeQuotaRefresh, useWake, wakeResultLabel } from "./Wake";
 import { Modal } from "./Modal";
 import { friendlyError, type Notice } from "./feedback";
 import { UpdateNotice, useUpdate } from "./Update";
@@ -163,6 +163,7 @@ function accountGridHasGlobalMutation(busy: string | null) {
     "save-current",
     "enable-switching",
     "recover-credentials",
+    "discard-credentials",
     "recover-reset-credit",
     "reset-damaged-store",
   ].includes(busy) || busy.startsWith("switch:") || busy.startsWith("reset:") || busy.startsWith("remove:");
@@ -213,6 +214,8 @@ export default function App() {
   const [live, setLive] = useState<LiveAccountView | null>(null);
   const [storage, setStorage] = useState<StorageView | null>(null);
   const [pendingCredentials, setPendingCredentials] = useState(0);
+  const [pendingCredentialsDiscardable, setPendingCredentialsDiscardable] = useState(false);
+  const [discardCredentialsConfirmation, setDiscardCredentialsConfirmation] = useState(false);
   const [refreshingWorkspace, setRefreshingWorkspace] = useState(false);
   const workspaceRefreshRunning = useRef(false);
   const [pendingReset, setPendingReset] = useState<PendingResetView | null>(null);
@@ -231,11 +234,10 @@ export default function App() {
   const confirm = useConfirmClick();
   const [notice, setNoticeState] = useState<Notice | null>(null);
   const setNotice = useCallback((next: Notice | null) => {
-    if (next && next.kind === "error" && next.target === undefined && currentDialog.current) {
-      setNoticeState({ ...next, target: currentDialog.current });
-      return;
-    }
     setNoticeState(next);
+  }, []);
+  const clearDialogError = useCallback((target: NonNullable<Dialog>) => {
+    setNoticeState((current) => current?.target === target ? null : current);
   }, []);
   const setDialog = useCallback((next: Dialog) => {
     currentDialog.current = next;
@@ -252,7 +254,7 @@ export default function App() {
   const locale = useMemo(() => resolveLocale(languagePreference), [languagePreference]);
   const t = useMemo(() => createTranslator(locale.language), [locale.language]);
 
-  const { quotas, failures: quotaFailures, now: clock, progress: refreshProgress, refresh: requestQuotaRefresh, refreshAll: refreshAllQuotas, refreshAfterChange: refreshChangedQuota, invalidate: invalidateQuota, applyReset: applyResetQuota, syncAccounts: syncQuotaAccounts } = useAccountQuota({
+  const { quotas, failures: quotaFailures, now: clock, progress: refreshProgress, refresh: requestQuotaRefresh, refreshAll: refreshAllQuotas, refreshAfterChange: refreshChangedQuota, refreshAfterWake, invalidate: invalidateQuota, applyReset: applyResetQuota, syncAccounts: syncQuotaAccounts } = useAccountQuota({
     accounts, activeId: live?.account?.id, enabled: !loading && storage?.status === "ready",
   });
 
@@ -303,6 +305,7 @@ export default function App() {
       setStorage(initial.storage);
       setPendingReset(initial.pending_reset ?? null);
       setPendingCredentials(initial.pending_credentials ?? 0);
+      setPendingCredentialsDiscardable(Boolean(initial.pending_credentials_discardable));
       setLive(initial.live || null);
       syncQuotaAccounts(orderedAccounts, activeAccountId, initial.storage.status === "ready");
       return true;
@@ -327,7 +330,12 @@ export default function App() {
   const updateFlow = useUpdate();
 
   const intake = useAccountIntake({
-    t, formatLocale: locale.formatLocale, notify: setNotice, onChanged: async () => { await loadSnapshot(); },
+    t,
+    formatLocale: locale.formatLocale,
+    dialogOpen: dialog === "add",
+    clearDialogError: () => clearDialogError("add"),
+    notify: setNotice,
+    onChanged: async () => { await loadSnapshot(); },
     onShow: visible => setDialog(visible ? "add" : null),
     onStartingSignIn: invalidateQuota,
     onAuthenticated: (account, target) => {
@@ -337,7 +345,12 @@ export default function App() {
   });
   const { startOAuth, chooseImportFile, openAddDialog } = intake;
   const wakeFlow = useWake({
-    t, notify: setNotice, onChanged: loadSnapshot, onRefreshed: refreshChangedQuota,
+    t,
+    dialogOpen: dialog === "wake",
+    clearDialogError: () => clearDialogError("wake"),
+    notify: setNotice,
+    onChanged: loadSnapshot,
+    onRefreshed: refreshAfterWake,
     onShow: visible => setDialog(visible ? "wake" : null),
   });
   const { wake, startWake } = wakeFlow;
@@ -362,6 +375,7 @@ export default function App() {
   const runTask = useCallback(
     async <T,>(key: string, task: () => Promise<T>, reload = true): Promise<T | undefined> => {
       const target = currentDialog.current ?? undefined;
+      if (target) clearDialogError(target);
       setBusy(key);
       try {
         const result = await task();
@@ -376,12 +390,13 @@ export default function App() {
         setBusy(null);
       }
     },
-    [loadSnapshot, setNotice, t],
+    [clearDialogError, loadSnapshot, setNotice, t],
   );
 
   const runVoidTask = useCallback(
     async (key: string, task: () => Promise<void>, reload = true): Promise<boolean> => {
       const target = currentDialog.current ?? undefined;
+      if (target) clearDialogError(target);
       setBusy(key);
       try {
         await task();
@@ -396,7 +411,7 @@ export default function App() {
         setBusy(null);
       }
     },
-    [loadSnapshot, setNotice, t],
+    [clearDialogError, loadSnapshot, setNotice, t],
   );
 
   // A refresh only reads quota, so the same account can start Wake while it
@@ -407,14 +422,13 @@ export default function App() {
       if (accountOperations.current.has(key)) {
         return undefined;
       }
-      const target = currentDialog.current ?? undefined;
 
       accountOperations.current.add(key);
       setAccountBusy((current) => ({ ...current, [accountId]: action }));
       try {
         return await task();
       } catch (error) {
-        setNotice({ kind: "error", text: friendlyError(t, error), target });
+        setNotice({ kind: "error", text: friendlyError(t, error) });
         return undefined;
       } finally {
         accountOperations.current.delete(key);
@@ -626,7 +640,7 @@ export default function App() {
     try {
       await api.openStorageMigrationRelease();
     } catch {
-      setNotice({ kind: "error", text: t("recovery.openMigrationReleaseFailed") });
+      setNotice({ kind: "error", text: t("recovery.openMigrationReleaseFailed"), target: "storage-recovery" });
     }
   };
 
@@ -648,8 +662,24 @@ export default function App() {
   const recoverSavedCredentials = async () => {
     const result = await runTask("recover-credentials", api.recoverPendingCredentials);
     if (result !== undefined) {
+      setDiscardCredentialsConfirmation(false);
       setDialog(null);
       setNotice({ kind: "success", text: t("notice.credentialsRecovered", { count: formatNumber(result, locale.formatLocale) }) });
+    } else {
+      await loadSnapshot();
+    }
+  };
+
+  const discardSavedCredentials = async () => {
+    if (!discardCredentialsConfirmation) {
+      setDiscardCredentialsConfirmation(true);
+      return;
+    }
+    const result = await runTask("discard-credentials", api.discardPendingCredentials);
+    setDiscardCredentialsConfirmation(false);
+    if (result !== undefined) {
+      setDialog(null);
+      setNotice({ kind: "success", text: t("notice.credentialsDiscarded", { count: formatNumber(result, locale.formatLocale) }) });
     } else {
       await loadSnapshot();
     }
@@ -755,18 +785,31 @@ export default function App() {
     return null;
   })();
 
-  const wakeQuotaStatus = (id: string) =>
-    quotaFailures[id]
-      ? t("wake.quotaFailed")
-      : wakeFlow.completedAt > 0 &&
-          quotas[id]?.status === "fresh" &&
-          (quotas[id]?.snapshot?.fetched_at_unix_ms ?? 0) >= wakeFlow.completedAt
-        ? t("wake.quotaUpdated")
-        : t("wake.quotaPending");
+  const wakeQuotaStatus = (id: string): string | undefined => {
+    const result = wake?.results.find((entry) => entry.account_id === id);
+    if (!result || !needsWakeQuotaRefresh(result)) {
+      return undefined;
+    }
+    const state = wakeFlow.quotaStates[id] ?? "pending";
+    if (state === "not_applicable") {
+      return undefined;
+    }
+    if (state === "updated") {
+      return t("wake.quotaUpdated");
+    }
+    if (state === "failed") {
+      return t("wake.quotaFailed");
+    }
+    return t("wake.quotaPending");
+  };
 
   const wakeFeedback = (id: string) => {
     const result = wake?.results.find((entry) => entry.account_id === id);
-    if (!result || result.result === "cancelled" || (result.result === "reply_received" && !quotaFailures[id])) {
+    if (!result || result.result === "cancelled") {
+      return undefined;
+    }
+    const quotaFailed = wakeFlow.quotaStates[id] === "failed";
+    if (result.result === "reply_received" && !quotaFailed) {
       return undefined;
     }
     return {
@@ -974,7 +1017,8 @@ export default function App() {
                 <AccountCard
                   account={account}
                   active={account.id === currentActiveId}
-                  busyAction={wakeFlow.startingAccount === account.id || (wake?.status === "running" && wake.current_account_id === account.id) ? "wake" : accountBusy[account.id] ?? (busy === "switch:" + account.id ? "switch" : undefined)}
+                  busyAction={wakeFlow.startingAccount === account.id ? "wake" : accountBusy[account.id] ?? (busy === "switch:" + account.id ? "switch" : undefined)}
+                  waking={wakeFlow.startingAccount === account.id || (wake?.status === "running" && wake.current_account_id === account.id)}
                   formatLocale={locale.formatLocale}
                   now={clock}
                   globalBusy={accountGridBusy}
@@ -1148,12 +1192,43 @@ export default function App() {
       ) : null}
 
       {dialog === "recover-credentials" ? (
-        <Modal dismissible={!runningAny("recover-credentials")} error={dialogError} onClose={() => setDialog(null)} t={t} title={t("safety.credentialsTitle")}>
+        <Modal
+          dismissible={!runningAny("recover-credentials", "discard-credentials")}
+          error={dialogError}
+          onClose={() => {
+            setDiscardCredentialsConfirmation(false);
+            setDialog(null);
+          }}
+          t={t}
+          title={t("safety.credentialsTitle")}
+        >
           <div className="confirm-panel">
             <CircleAlert size={26} />
             <p>{t("recovery.credentialsBody")}</p>
+            {discardCredentialsConfirmation ? <p>{t("recovery.credentialsDiscardWarning")}</p> : null}
             <div className="modal-actions">
-              <button className="button button-secondary" disabled={busy !== null} onClick={() => setDialog(null)} type="button">{t("common.cancel")}</button>
+              <button
+                className="button button-secondary"
+                disabled={busy !== null}
+                onClick={() => {
+                  setDiscardCredentialsConfirmation(false);
+                  setDialog(null);
+                }}
+                type="button"
+              >
+                {t("common.cancel")}
+              </button>
+              {pendingCredentialsDiscardable ? (
+                <button
+                  className="button button-danger"
+                  disabled={busy !== null}
+                  onClick={() => void discardSavedCredentials()}
+                  type="button"
+                >
+                  {busy === "discard-credentials" ? <LoaderCircle className="spin" size={16} /> : <Trash2 size={16} />}
+                  {discardCredentialsConfirmation ? t("recovery.confirmDiscard") : t("recovery.discard")}
+                </button>
+              ) : null}
               <button className="button button-primary" disabled={busy !== null} onClick={() => void recoverSavedCredentials()} type="button">
                 {busy === "recover-credentials" ? <LoaderCircle className="spin" size={16} /> : null}
                 {t("recovery.finishSave")}
@@ -1297,7 +1372,6 @@ export default function App() {
           busy={busy}
           error={dialogError}
           flow={wakeFlow}
-          hasQuotaFailure={(id) => Boolean(quotaFailures[id])}
           quotaStatus={wakeQuotaStatus}
           startOAuth={startOAuth}
           t={t}

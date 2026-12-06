@@ -161,11 +161,10 @@ where
     F: FnOnce() -> Result<ChatGptClient, String>,
 {
     let operation = state.acquire_operation()?;
-    ensure_ready_for_credential_operation(state, &operation)?;
+    ensure_ready_for_file_credential_operation_at(state, &operation, codex_home)?;
 
     // This action never writes the live profile. In particular, a running
     // Codex process must not turn a read/save operation into token refresh.
-    require_file_store(codex_home)?;
     let original_credential = codex::read_optional_auth_document(codex_home)?
         .ok_or_else(|| "Codex is not signed in with a file-backed credential".to_string())?;
     let kind = document_kind(&original_credential)?;
@@ -284,15 +283,23 @@ fn save_current_chatgpt_snapshot(
 /// ephemeral credential. The current file credential must already be a saved
 /// GSwitch account, so a failed configuration write cannot orphan it.
 pub fn enable_file_store(state: &AppState) -> Result<bool, String> {
-    let operation = state.acquire_operation()?;
-    ensure_ready_for_credential_operation(state, &operation)?;
-    runtime::ensure_no_external_codex(&[])?;
-
     let codex_home = codex::codex_home()?;
-    let mode = codex::credential_store_mode(&codex_home)?;
+    enable_file_store_at(state, &codex_home)
+}
+
+fn enable_file_store_at(state: &AppState, codex_home: &std::path::Path) -> Result<bool, String> {
+    let operation = state.acquire_operation()?;
+    let mode = codex::credential_store_mode(codex_home)?;
     if mode == CredentialStoreMode::File {
+        if state.pending_switch_under_operation(&operation)?.is_some() {
+            settle_pending_switch_at(state, &operation, codex_home).map_err(|_| {
+                "GSwitch could not confirm the current Codex account; refresh its state before continuing"
+                    .to_string()
+            })?;
+        }
         return Ok(false);
     }
+    runtime::ensure_no_external_codex(&[])?;
     if matches!(
         mode,
         CredentialStoreMode::Keyring | CredentialStoreMode::Ephemeral
@@ -303,7 +310,7 @@ pub fn enable_file_store(state: &AppState) -> Result<bool, String> {
         return Err("Codex credential storage mode is not supported by GSwitch".to_string());
     }
 
-    let credential = codex::read_optional_auth_document(&codex_home)?.ok_or_else(|| {
+    let credential = codex::read_optional_auth_document(codex_home)?.ok_or_else(|| {
         "GSwitch needs an existing file-backed Codex credential before it can enable switching"
             .to_string()
     })?;
@@ -313,7 +320,7 @@ pub fn enable_file_store(state: &AppState) -> Result<bool, String> {
         .account_by_identity_under_operation(&operation, &identity)?
         .ok_or_else(|| "Save the current Codex account before enabling switching".to_string())?;
 
-    let mut server = AppServer::start(&codex_home)?;
+    let mut server = AppServer::start(codex_home)?;
     runtime::ensure_no_external_codex(&[server.pid()])?;
     let config = server.config_read(1)?;
     reject_managed_store_origin(&config)?;
@@ -329,7 +336,7 @@ pub fn enable_file_store(state: &AppState) -> Result<bool, String> {
     }
     runtime::ensure_no_external_codex(&[server.pid()])?;
 
-    let refreshed = codex::read_optional_auth_document(&codex_home)?.ok_or_else(|| {
+    let refreshed = codex::read_optional_auth_document(codex_home)?.ok_or_else(|| {
         "Codex credentials disappeared while enabling account switching".to_string()
     })?;
     if document_kind(&refreshed)? != kind || derive_identity(&kind, &refreshed)? != identity {
@@ -339,9 +346,12 @@ pub fn enable_file_store(state: &AppState) -> Result<bool, String> {
         state,
         &operation,
         &saved.id,
-        refreshed,
+        refreshed.clone(),
         saved.credential_generation,
     )?;
+    if state.pending_switch_under_operation(&operation)?.is_some() {
+        state.settle_pending_switch_under_operation(&operation, Some((&identity, &refreshed)))?;
+    }
     Ok(true)
 }
 
@@ -502,8 +512,16 @@ where
 }
 
 pub fn remove_saved_account(state: &AppState, id: &str) -> Result<(), String> {
+    let codex_home = codex::codex_home()?;
+    remove_saved_account_at(state, id, &codex_home)
+}
+
+fn remove_saved_account_at(
+    state: &AppState,
+    id: &str,
+    codex_home: &std::path::Path,
+) -> Result<(), String> {
     let operation = state.acquire_operation()?;
-    ensure_ready_for_credential_operation(state, &operation)?;
     if state
         .pending_reset_credit_under_operation(&operation)?
         .is_some_and(|pending| pending.account_id == id)
@@ -512,9 +530,14 @@ pub fn remove_saved_account(state: &AppState, id: &str) -> Result<(), String> {
     }
     let target = state.account_by_id_under_operation(&operation, id)?;
     let (_, target_identity) = stored_identity(&target)?;
-    let codex_home = codex::codex_home()?;
-    if codex::credential_store_mode(&codex_home)? == CredentialStoreMode::File {
-        if let Some(current) = codex::read_optional_auth_document(&codex_home)? {
+    if codex::credential_store_mode(codex_home)? == CredentialStoreMode::File {
+        if state.pending_switch_under_operation(&operation)?.is_some() {
+            settle_pending_switch_at(state, &operation, codex_home).map_err(|_| {
+                "GSwitch could not confirm the current Codex account; refresh its state before continuing"
+                    .to_string()
+            })?;
+        }
+        if let Some(current) = codex::read_optional_auth_document(codex_home)? {
             if credential_identity(&current)?.1 == target_identity {
                 return Err("The active Codex account cannot be removed".to_string());
             }
@@ -527,14 +550,14 @@ pub fn remove_saved_account(state: &AppState, id: &str) -> Result<(), String> {
 pub(crate) const PENDING_RESET_BLOCKS_REMOVAL: &str =
     "This account has an unfinished reset; resolve it before removing the account";
 
-fn ensure_ready_for_credential_operation(
+fn ensure_ready_for_file_credential_operation_at(
     state: &AppState,
     operation: &OperationGuard<'_>,
+    codex_home: &std::path::Path,
 ) -> Result<(), String> {
+    require_file_store(codex_home)?;
     if state.pending_switch_under_operation(operation)?.is_some() {
-        let codex_home = codex::codex_home()?;
-        require_file_store(&codex_home)?;
-        settle_pending_switch_at(state, operation, &codex_home).map_err(|_| {
+        settle_pending_switch_at(state, operation, codex_home).map_err(|_| {
             "GSwitch could not confirm the current Codex account; refresh its state before continuing"
                 .to_string()
         })?;
@@ -2015,6 +2038,91 @@ mod tests {
                 .status,
             LiveAccountStatus::Ready
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn non_file_store_removal_allows_unrelated_accounts_and_protects_pending_switch_accounts() {
+        let (state, target, root) = state_with_chatgpt_target();
+        let other = {
+            let operation = state.acquire_operation().expect("operation");
+            state
+                .upsert_under_operation(
+                    &operation,
+                    crate::accounts::AccountDraft {
+                        label: None,
+                        default_label: "other@example.com".into(),
+                        kind: AccountKind::ChatGpt,
+                        email: Some("other@example.com".into()),
+                        plan_type: None,
+                        workspace_name: Some("Other".into()),
+                        account_structure: Some("workspace".into()),
+                        identity: AccountIdentity::ChatGpt {
+                            user_id: "other-user".into(),
+                            workspace_id: Some("other-workspace".into()),
+                        },
+                        credential: credential("other-user", "other-workspace", "other-token"),
+                    },
+                )
+                .expect("save other")
+        };
+        let home = root.join("codex");
+        fs::create_dir_all(&home).expect("codex home");
+        fs::write(
+            home.join("config.toml"),
+            "cli_auth_credentials_store = \"auto\"\n",
+        )
+        .expect("auto config");
+        prepare_interrupted_switch(&state, &target, None);
+
+        assert_eq!(
+            remove_saved_account_at(&state, &target.id, &home).expect_err("protect pending target"),
+            "The active Codex account cannot be removed"
+        );
+        remove_saved_account_at(&state, &other.id, &home)
+            .expect("unrelated account can still be removed in auto mode");
+        assert_eq!(state.list().expect("remaining").len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn enable_file_store_at_does_not_deadlock_on_pending_switch_in_file_or_auto_mode() {
+        let (state, target, root) = state_with_chatgpt_target();
+        let home = root.join("codex");
+        fs::create_dir_all(&home).expect("codex home");
+        codex::write_auth_document(&home, &target.credential).expect("auth");
+        prepare_interrupted_switch(&state, &target, None);
+
+        assert!(!enable_file_store_at(&state, &home).expect("already file settles switch"));
+        assert!(!state.has_pending_switch().expect("settled"));
+
+        prepare_interrupted_switch(&state, &target, None);
+        fs::write(
+            home.join("config.toml"),
+            "cli_auth_credentials_store = \"auto\"\n",
+        )
+        .expect("auto config");
+        fs::remove_file(home.join("auth.json")).expect("remove auth");
+        let err = enable_file_store_at(&state, &home).expect_err("missing auth in auto mode");
+        assert!(
+            err.contains("needs an existing file-backed Codex credential") || err.contains("Codex")
+        );
+        assert!(!err.contains("Enable account switching with a file-backed"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn save_current_account_at_uses_passed_codex_home_to_settle_pending_switch() {
+        let (state, target, root) = state_with_chatgpt_target();
+        let home = root.join("codex");
+        fs::create_dir_all(&home).expect("codex home");
+        prepare_interrupted_switch(&state, &target, None);
+        // No auth.json in `home`: settlement retires the pending switch to signed-out,
+        // and save_current_account_at reports not signed in rather than reading env CODEX_HOME.
+        let err =
+            save_current_account_at(&state, &home, ChatGptClient::new).expect_err("not signed in");
+        assert_eq!(err, "Codex is not signed in with a file-backed credential");
+        assert!(!state.has_pending_switch().expect("settled"));
         fs::remove_dir_all(root).unwrap();
     }
 }

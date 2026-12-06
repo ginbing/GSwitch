@@ -138,24 +138,26 @@ export function useAccountQuota({ accounts, activeId, enabled }: Input) {
         if (failureCode(error) !== "manual_refresh_needed" || !valid()) throw error;
         return lanes.current.run("signIn", () => valid() ? api.refreshAccountQuota(id, false) : Promise.reject(cancelled()));
       });
-    request.promise = attempt.then(
-      quota => {
-        if (quota) receive({ kind: "refresh", id, epoch: request.epoch, request, quota });
-        return quota;
-      },
-      error => {
-        // A discarded failure must not reappear as a caller's toast/batch error.
-        if (receive({ kind: "failure", id, epoch: request.epoch, request, error })) throw error;
-        return undefined;
-      },
-    );
     const forget = () => {
       if (requests.current.get(id) === request) {
         if (request.started) lastAttempt.current.set(id, Date.now());
         requests.current.delete(id);
       }
     };
-    void request.promise.then(forget, forget);
+    request.promise = attempt.then(
+      quota => {
+        if (quota) receive({ kind: "refresh", id, epoch: request.epoch, request, quota });
+        forget();
+        return quota;
+      },
+      error => {
+        // A discarded failure must not reappear as a caller's toast/batch error.
+        const reported = receive({ kind: "failure", id, epoch: request.epoch, request, error });
+        forget();
+        if (reported) throw error;
+        return undefined;
+      },
+    );
     return request.promise;
   }, [receive]);
 
@@ -204,6 +206,22 @@ export function useAccountQuota({ accounts, activeId, enabled }: Input) {
     setChangedAccounts(current => ({ ...current, [id]: revision }));
   }, []);
 
+  const refreshAfterWake = useCallback(async (id: string): Promise<boolean> => {
+    const inflight = requests.current.get(id);
+    if (inflight?.started) {
+      await inflight.promise.catch(() => undefined);
+    }
+    if (!mounted.current || !inputs.current.enabled || !members.current.has(id)) {
+      return false;
+    }
+    try {
+      const quota = await refresh(id, true);
+      return quota !== undefined;
+    } catch {
+      return false;
+    }
+  }, [refresh]);
+
   useEffect(() => {
     if (!enabled) return;
     const ready = Object.entries(changedAccounts).filter(([id, revision]) => {
@@ -242,5 +260,5 @@ export function useAccountQuota({ accounts, activeId, enabled }: Input) {
     } finally { batch.current = false; if (mounted.current) setProgress(null); }
   }, [refresh]);
 
-  return { quotas: view.quotas, failures: view.failures, now, progress, refresh, refreshAll, refreshAfterChange, invalidate, applyReset, syncAccounts };
+  return { quotas: view.quotas, failures: view.failures, now, progress, refresh, refreshAll, refreshAfterChange, refreshAfterWake, invalidate, applyReset, syncAccounts };
 }

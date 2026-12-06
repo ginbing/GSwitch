@@ -461,14 +461,17 @@ heading counts replies, uncertain requests, failures, and cancellations. If the 
 progress, it retains the operation ID and retries status reads without
 restarting the request. Wake all, selected Wake, and single-card Wake all run in
 the background without auto-opening a dialog; the card actively being woken
-(`current_account_id`) shows a spinner. While running, the toolbar button shows
+(`current_account_id`) shows a non-blocking spinner on its Wake button while
+leaving Refresh, Switch, and clicking Wake to open progress enabled. While running, the toolbar button shows
 `Waking (n)` and opens details on click; closing running details does not cancel
 the operation or its status reads. Completion syncs `appSnapshot` first, queues
-quota refreshes, fires a summary notice, and returns the toolbar button to
+post-Wake quota refreshes for accounts where a request was sent or possibly sent
+(skipping `cancelled`, `needs_sign_in`, and `not_sent` rows, and waiting for any
+already-started pre-Wake refresh before reading post-Wake quota), fires a summary notice, and returns the toolbar button to
 **Wake all** so a second click starts a new Wake rather than reopening old
-results. Each row in `WakeDialog` shows the Wake reply status separately from
+results. Each eligible row in `WakeDialog` shows the Wake reply status separately from
 its post-Wake quota refresh status (`Quota updated`, `Quota update pending`, or
-`Quota update failed`). When an account had a Wake failure or quota refresh
+`Quota update failed`). When an account had a Wake failure or post-Wake quota refresh
 failure, its card shows a compact status strip with **Details**, and the
 section header exposes **Wake results** until the next Wake starts; when every
 account replied cleanly with no quota failure, closing `WakeDialog` clears the
@@ -497,13 +500,18 @@ as described in [architecture.md](./architecture.md); interruption leaves the
 old source recoverable.
 
 Pending-credential recovery is an explicit Rust command, not automatic startup
-replay. `AppSnapshot` exposes only `pending_credentials` count, which surfaces a
+replay. `AppSnapshot` exposes only the non-active `pending_credentials` count
+(excluding actively finishing OAuth staging files) and whether all remaining
+entries are permanently obsolete (`pending_credentials_discardable`), surfacing a
 recovery notice and confirmation dialog in the WebView. Confirming recovery
 rederives identity, checks the saved generation before replacing an existing
 credential, and refuses a stale or ambiguous entry. For an account not yet
 saved, it creates one local recovered profile without a provider request. A
 successful store commit precedes removal of the pending file; the command
-returns only the number recovered.
+returns only the number recovered. When only permanently unapplicable entries
+remain (for example, superseded by a newer sign-in or belonging to a removed
+account), the dialog offers an explicit two-click discard that retires only
+those obsolete entries and never deletes a recoverable copy.
 
 A damaged GSwitch account store starts in recovery mode. Resetting it preserves
 the damaged file under a recovery name and creates an empty GSwitch store; it
