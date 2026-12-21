@@ -1,6 +1,4 @@
-// Quota reads run in independent lanes, so a refresh the user asked for never
-// waits behind automatic work. Each lane runs at most its limit of tasks at
-// once and starts waiting tasks in the order they arrived.
+// Separate queues keep manual refreshes from waiting behind automatic ones.
 export class RefreshLanes<Lane extends string> {
   private readonly running = new Map<Lane, number>();
   private readonly waiting = new Map<Lane, Array<() => void>>();
@@ -12,8 +10,7 @@ export class RefreshLanes<Lane extends string> {
     if (running < this.limits[lane]) {
       this.running.set(lane, running + 1);
     } else {
-      // A finishing task hands its slot straight to the next waiter, so a
-      // task arriving in between can never push the lane over its limit.
+      // Hand off the slot directly so a new arrival cannot take it first.
       await new Promise<void>((resolve) => {
         const queue = this.waiting.get(lane) ?? [];
         queue.push(resolve);

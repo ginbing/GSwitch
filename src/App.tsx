@@ -169,9 +169,8 @@ function accountGridHasGlobalMutation(busy: string | null) {
   ].includes(busy) || busy.startsWith("switch:") || busy.startsWith("reset:") || busy.startsWith("remove:");
 }
 
-// Irreversible actions take two clicks on the same button, as Codex's own
-// reset button does. A second click within 300 ms of the first is ignored so a
-// double-click cannot act on its own, and pressing anywhere else disarms it.
+// Ignore rapid double-clicks so one gesture cannot confirm an irreversible action.
+// Clicking elsewhere cancels the pending confirmation.
 const CONFIRM_GUARD_MS = 300;
 
 function useConfirmClick() {
@@ -541,7 +540,6 @@ export default function App() {
     }
   };
 
-  // Each outcome says whether a credit was used, and which one.
   const resetOutcomeNotice = (result: ResetCreditOutcome): Notice => {
     const account = accounts.find((saved) => saved.id === result.account_id);
     const name = account ? accountPrimaryName(account) : t("recovery.removedAccount");
@@ -568,8 +566,6 @@ export default function App() {
     }
   };
 
-  // Redeems the credit on the row the user confirmed. Rust matches it again
-  // against a fresh provider read before consuming anything.
   const redeemReset = async (credit: ResetCreditDetail, pick: string) => {
     if (!resetAccount) {
       return;
@@ -605,8 +601,7 @@ export default function App() {
     setDialog(null);
   };
 
-  // Rust offers a discard only when retrying can no longer consume the
-  // recorded credit; the second click confirms.
+  // Rust permits discard only when a retry can no longer consume the credit.
   const discardPendingReset = async () => {
     if (!discardConfirmation) {
       setDiscardConfirmation(true);
@@ -714,7 +709,6 @@ export default function App() {
     ? accounts.find((account) => account.id === pendingReset.account_id)
     : undefined;
   const storageRecovery = storage?.status === "recovery_required";
-  // Accounts saved by 1.0.30 or earlier that only 1.0.31 and 1.0.32 can move.
   const legacyVault = storageRecovery && storage?.reason === "legacy_vault";
   const accountGridBusy = accountGridHasGlobalMutation(busy);
   // A dialog stays closable while unrelated work runs; only its own operation

@@ -1,9 +1,8 @@
 import type { QuotaRefreshFailureCode, QuotaView } from "./types";
 
-// The account Codex is using is the only one whose quota keeps moving.
+// Poll the active account more often because local use changes its quota.
 export const ACTIVE_REFRESH_MS = 2 * 60_000;
 export const ACTIVE_FOCUS_REFRESH_MS = 60_000;
-// Other accounts change only when used elsewhere or when a window resets.
 export const OTHER_REFRESH_MS = 30 * 60_000;
 
 // Automatic reads cannot fix these; they wait for the user's own action.
@@ -23,8 +22,6 @@ export interface RefreshDueOptions {
   now: number;
 }
 
-// Decides whether an automatic read is worth making: the quota is unknown, it
-// is old for its role, or a quota window has reset since the last read.
 export function quotaRefreshDue(quota: QuotaView | undefined, options: RefreshDueOptions) {
   if (quota?.status === "not_applicable") {
     return false;
@@ -32,8 +29,7 @@ export function quotaRefreshDue(quota: QuotaView | undefined, options: RefreshDu
   if (options.failure && WAITS_FOR_USER.has(options.failure)) {
     return false;
   }
-  // A stale reading (marked after a reset, or kept after a failed read) counts
-  // as unread; the last attempt still spaces out retries.
+  // Ignore stale readings but still space retries from the last attempt.
   const readAt = quota?.status === "stale" ? 0 : quota?.snapshot?.fetched_at_unix_ms ?? 0;
   const since = Math.max(readAt, options.lastAttemptAt ?? 0);
   if (since === 0 || since > options.now) {
