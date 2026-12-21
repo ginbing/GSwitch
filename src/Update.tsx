@@ -11,19 +11,15 @@ interface PendingUpdate {
   delivery: UpdateDelivery;
 }
 
-// A running GSwitch checks again after six hours, when it comes back to the
-// foreground an hour after its last check, and five minutes after a failure.
 const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const UPDATE_FOCUS_CHECK_MS = 60 * 60 * 1000;
 const UPDATE_RETRY_MS = 5 * 60 * 1000;
-// A stalled check counts as failed so the schedule keeps running. The timeout
-// applies to the check request only, not to the download.
+// Time out stalled checks so retries continue. Downloads have no such deadline.
 const UPDATE_CHECK_TIMEOUT_MS = 30 * 1000;
 const MAX_UPDATE_NOTES = 12;
 const MAX_UPDATE_NOTE_LENGTH = 300;
 
-// Notes come from the unsigned latest.json, so they are only ever shown as
-// bounded plain text. GSwitch's manifest adds them per UI language.
+// Notes come from unsigned latest.json. Render only bounded plain text.
 function updateNotes(update: AvailableUpdate, language: AppLanguage) {
   const localized = update.rawJson?.localized_notes;
   const value = localized && typeof localized === "object"
@@ -38,7 +34,6 @@ function updateNotes(update: AvailableUpdate, language: AppLanguage) {
     .map((line) => line.slice(0, MAX_UPDATE_NOTE_LENGTH));
 }
 
-// Owns the signed-update schedule and the offered update for the whole run.
 export function useUpdate() {
   const [pending, setPending] = useState<PendingUpdate | null>(null);
   const [phase, setPhase] = useState<UpdatePhase>("available");
@@ -78,8 +73,7 @@ export function useUpdate() {
       }
       nextCheck = UPDATE_CHECK_INTERVAL_MS;
     } catch {
-      // A failed background check stays quiet and is retried soon. A
-      // user-initiated install reports an actionable retry state instead.
+      // Background checks retry silently. Install failures surface to the user.
     } finally {
       checkInFlight.current = false;
       window.clearTimeout(checkTimer.current);

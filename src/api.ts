@@ -19,8 +19,7 @@ import type {
 
 export type UpdateDelivery = "installer_exits" | "relaunch_required" | "release_download";
 
-// Keep provider payloads on the Rust side. The WebView only deals with this
-// small, display-oriented capacity view.
+// Keep raw provider data in Rust. Only display fields cross into the WebView.
 export const api = {
   runtimeInfo: () => invoke<RuntimeInfo>("get_runtime_info"),
   appSnapshot: () => invoke<AppSnapshot>("get_app_snapshot"),

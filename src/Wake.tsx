@@ -117,8 +117,7 @@ export function useWake(input: Input) {
         timer = window.setTimeout(poll, 850);
         return;
       }
-      // Keep this operation running until its local-state check finishes, so
-      // another click cannot race its completion feedback or resend a request.
+      // Keep retries blocked until the local check settles to avoid duplicate requests.
       let synced = false;
       try {
         synced = await inputs.current.onChanged();
