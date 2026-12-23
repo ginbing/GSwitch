@@ -5,32 +5,15 @@ and its implementation deliberately small.
 
 ## Authority by proposition
 
-The maintainer's current request owns task scope, product acceptance, public
-copy, visual taste, and semantic-ownership changes. A document, Issue, test,
-review, or agent statement cannot create that acceptance by itself.
+The maintainer's current request owns task scope, product acceptance, public copy, visual taste, and semantic-ownership changes:
 
-Resolve other claims by what they describe:
+- **Executable behavior:** observed Codex/runtime/OS behavior, then consumed code/config/schema/artifacts, then behavioral tests, then prose.
+- **Durable meaning:** maintainer decision, then smallest canonical owner routed by `docs/README.md`, then source as evidence.
+- **Task procedure:** current executable command/workflow and official provider contract, paired with its local document.
+- **Dynamic state:** live provider, OS, GitHub, or private evidence—not an undated repository assertion.
 
-- **Current executable behavior:** observed Codex/runtime or operating-system
-  behavior, then the code, configuration, schema, or generated artifact it
-  actually consumes, then behavioral tests, then prose.
-- **Durable product and architecture meaning:** the maintainer's current
-  decision, then the smallest canonical document routed by `docs/README.md`,
-  then source as evidence or inference.
-- **Task procedure:** the current executable command, workflow, and official
-  provider contract, with the matching local document explaining inputs,
-  actions, proof, and stop points.
-- **Dynamic operational state:** the live provider, OS, GitHub, or private
-  evidence—not an undated repository assertion.
-
-Existing patterns are preferences, not authority over those sources. Issues
-own current shared work only; they are not product acceptance, a roadmap
-archive, an engineering notebook, a PR-strategy ledger, or durable product
-truth. Closed Issues and old PRs are historical evidence only.
-
-When a durable decision changes, update its existing owner in the same change.
-Do not create a second documentation index, strategy/status store, mutation
-path, account mirror, or parallel source of truth.
+Issues own current shared work only (never acceptance or durable truth); closed Issues, old PRs, and existing patterns do not override those sources.
+Update changed durable decisions in their existing owner in the same change; never add a second docs index, status store, mutation path, account mirror, or parallel source of truth.
 
 ## Working rules
 
@@ -151,10 +134,17 @@ recovery, and capacity mutations require regression coverage. Validate real
 boundaries—provider protocol, filesystem behavior, process safety, and rendered
 user flows—where relevant. Do not claim a check ran unless it did.
 
-Use `docs/testing.md` for the current local and CI procedures. Read the active
-GitHub ruleset for merge requirements; do not infer live required checks from
-this file. CI green alone does not prove the product, provider, installer,
-signing, or recovery claim.
+Use `docs/testing.md` for the current local and CI procedures. Common local
+checks:
+
+- Frontend checks and production build: `pnpm run ci:source frontend`
+- Windows installer helper checks (when `install.ps1` or helper logic changes): `pwsh -NoProfile -File scripts/test-install-helper.ps1`
+- Desktop compilation check without bundling: `pnpm tauri build --no-bundle`
+- Release configuration check: `pnpm run version:check`
+
+Read the active GitHub ruleset for merge requirements; do not infer live
+required checks from this file. CI green alone does not prove the product,
+provider, installer, signing, or recovery claim.
 
 After implementation, report changed behavior, actual validation, limitations,
 commits, and any required user handoff. Once the accepted claim has the
