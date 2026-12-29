@@ -1,15 +1,11 @@
 {
-  "version": "1.0.37",
+  "version": "1.0.38",
   "en": [
-    "Refresh now updates the current account, pending actions, and quota together.",
-    "Interrupted switches safely reconcile with the current Codex sign-in.",
-    "Start Wake again after completion, with per-account replies and quota updates shown separately.",
-    "Complete unfinished sign-in saves, discard obsolete recovery copies, and keep recovery errors visible."
+    "On Linux, fixed a security issue that could interrupt communication with desktop services over D-Bus.",
+    "Updated the JSON parser to address three security advisories."
   ],
   "zh-CN": [
-    "刷新同时同步当前账户、待处理事项和额度。",
-    "未完成的切换会按 Codex 当前登录状态安全处理。",
-    "唤醒完成后可直接再次发起请求，逐个账户区分回复结果和额度更新。",
-    "支持完成未保存的登录、放弃过期恢复副本，并保留恢复过程中的错误提示。"
+    "修复了 Linux 上可能导致 GSwitch 与桌面服务之间的 D-Bus 通信中断的安全问题。",
+    "更新了 JSON 解析库，修复三项安全问题。"
   ]
 }
